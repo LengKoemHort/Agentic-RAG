@@ -1,98 +1,167 @@
-# Agent Chat Frontend
+# DocBot — Frontend (agent_client)
 
-A NextJS-based chat interface for interacting with AI agents, featuring document management and secure authentication.
+A **Next.js 15** enterprise chat interface for the DocBot Agentic RAG system. Provides AI-powered document Q&A, document management, session history, and admin feedback review — supporting **Khmer and English** languages.
+
+---
+
+## ✨ Features
+
+- 💬 **AI Chat** — Streaming responses with citations, thumbs up/down feedback, copy-to-clipboard
+- 📄 **Document Management** — Upload, version control, archive, restore, and view PDFs inline
+- 🔍 **Document Search** — Full-text search across all indexed documents
+- 🗂️ **Chat Sessions** — Persistent chat history with rename, archive, and delete
+- 🌐 **Bilingual UI** — Khmer and English support throughout
+- 📊 **Admin Feedback Page** — Superadmin review of user feedback submissions
+- 🌙 **Dark / Light Mode** — System-aware theme toggle
+- 📱 **Responsive** — Mobile-friendly sidebar and layouts
+- 🔐 **JWT Auth** — Token-based authentication with auto-refresh; optional LDAP/AD integration
+
+---
+
+## 🛠️ Tech Stack
+
+| Layer | Technology |
+|---|---|
+| Framework | Next.js 15 (App Router, Turbopack) |
+| Language | TypeScript |
+| Styling | Tailwind CSS + shadcn/ui |
+| State | React Context + TanStack Query |
+| HTTP | Axios |
+| Animation | Framer Motion |
+| PDF Viewer | pdfjs-dist / react-pdf |
+| Forms & Validation | Zod |
+| Tables | TanStack Table |
+
+---
 
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Node.js 16+ 
-- npm or yarn
-- Backend API running (see backend README)
 
-### Configure Environment Variables
+- **Node.js 18+**
+- **npm** or yarn
+- Backend API running — see [`agent_developer` README](../agent_developer/README.md)
+
+### 1. Configure environment
 
 ```bash
 cp .env.example .env
 ```
- Open .env and adjust the values according to the backend setup.
 
-### Installation
+Edit `.env` and set your values:
 
-1. **Install dependencies**
+```env
+NEXT_PUBLIC_API_BASE_URL=https://api.your-domain.com       # Production backend URL
+NEXT_PUBLIC_API_BASE_URL_LOCALHOST=http://localhost:8000    # Local backend URL
+FRONTEND_URL=https://your-domain.com
+HOST=0.0.0.0
+PORT=3000
+```
+
+### 2. Install dependencies
+
 ```bash
 npm install
 ```
-### ⚠️ Troubleshooting Network Issues
 
-If `npm install` fails due to company network restrictions, try running:
+> **⚠️ Corporate network issue?** If `npm install` fails:
+> ```bash
+> npm config set registry https://registry.npmjs.org/
+> npm config set strict-ssl false
+> ```
 
-```bash
-npm config set registry https://registry.npmjs.org/
-npm config set strict-ssl false
-```
+### 3. Start the development server
 
-2. **Start development server**
 ```bash
 npm run dev
 ```
 
-3. **Open your browser**
-- **Frontend**: http://localhost:9898
-- **Login**: Use the dummy user credentials from your backend setup
+Open **http://localhost:3000** in your browser and log in with your credentials.
 
+---
 
-## Project Structure
+## 📜 Available Scripts
+
+| Command | Description |
+|---|---|
+| `npm run dev` | Start dev server with Turbopack (port 3000) |
+| `npm run build` | Build for production |
+| `npm run start` | Start the production build |
+| `npm run lint` | Run ESLint |
+| `npm run dev:https` | Start dev server with HTTPS (uses `server.cjs`) |
+
+---
+
+## 📁 Project Structure
+
 ```
-📁 .next/                     # Next.js build output
-📁 node_modules/              # NPM dependencies
-📁 public/                    # Static assets (images, fonts)
-📁src/                        # Main source code
-├── 📁 app/                   # Next.js App Router pages
-│   ├── 📁 (auth)/            # Authentication pages (login, signup)
-│   ├── 📁 (main)/            # Main application pages
-│   │   ├── 📁 _chatbot/      # Chatbot feature pages & components
-│   │   ├── 📁 _document-management/  # Document feature pages & components
-│   │   ├── 📁 c/             # Chat-related routes
-│   │   └── 📁 d/             # Document-related routes
-│   ├── 📄 layout.tsx         # Root layout component
-│   └── 📄 page.tsx           # Home page
-├── 📁 components/            # Reusable UI components
-│   ├── 📁 Header/            # Application header components
-│   ├── 📁 mobile/            # Mobile-specific components
-│   ├── 📁 PDFViewer/         # PDF viewing functionality
-│   ├── 📁 Sidebar/           # Navigation sidebar components
-│   ├── 📁 ui/                # Base UI components (shadcn/ui style)
-│   ├── 📄 LoadingScreen.tsx  # Global loading component
-│   ├── 📄 Portal.tsx         # Modal portal component
-│   ├── 📄 SearchModal.tsx    # Global search functionality
-│   └── 📄 UserAccount.tsx    # User account dropdown/menu
-├── 📁 context/               # React Context providers
-├── 📁 lib/                   # Utility functions and configurations
-├── 📁 services/              # API service functions
-├── 📁 types/                 # TypeScript type definitions
-│
-📄 .env                   # Configure environment vairables
-📄 next.config.ts         # Next.js configuration
-📄 tailwind.config.mjs    # Tailwind CSS setup
-📄 package.json           # Project dependencie
+agent_client/
+├── src/
+│   ├── app/
+│   │   ├── (auth)/                      # Login page
+│   │   ├── (main)/
+│   │   │   ├── _chatbot/                # Chat interface + components
+│   │   │   │   ├── [[...id]]/page.tsx   # Main chat page (session routing)
+│   │   │   │   └── (components)/        # ChatInput, MessageCard, etc.
+│   │   │   ├── _document-management/    # Document list, upload, archive
+│   │   │   ├── feedback/                # Admin feedback review page
+│   │   │   ├── profile/                 # User profile settings
+│   │   │   └── settings/                # App settings
+│   │   └── v/[id]/                      # Inline PDF viewer
+│   ├── components/
+│   │   ├── Header/                      # Top bar & user profile
+│   │   ├── Sidebar/                     # Navigation sidebar + history
+│   │   ├── mobile/                      # Mobile-specific layouts
+│   │   ├── ui/                          # Base UI primitives (shadcn/ui)
+│   │   ├── SearchModal.tsx              # Global document search
+│   │   └── document-references.tsx      # Citation display component
+│   ├── context/
+│   │   └── ChatContext.tsx              # Chat session & message state
+│   ├── hooks/
+│   │   ├── useChatAutoScroll.ts         # Auto-scroll on new messages
+│   │   ├── useOptimizedStreaming.ts      # Streaming response handler
+│   │   └── useErrorHandler.ts           # Global error handling
+│   ├── services/
+│   │   ├── chats/chat.service.tsx        # Chat & session API calls
+│   │   ├── documents/document.service.tsx
+│   │   └── users/user.service.tsx
+│   ├── types/                           # TypeScript type definitions
+│   └── lib/
+│       └── axios.tsx                    # Axios instance with JWT interceptors
+├── public/                              # Static assets
+├── .env.example                         # Environment variable template
+├── next.config.ts                       # Next.js config
+├── tailwind.config.mjs                  # Tailwind config
+└── package.json
 ```
 
-## Usage
+---
 
-### First Time Setup
-1. Start the backend services first
-2. Configure .env variables
-3. Run the frontend
-4. Login with your dummy user credentials
-5. You should see Chatbot and Documents Management Dashboard
+## 🔑 Environment Variables
 
-### Daily Development
+| Variable | Required | Description |
+|---|---|---|
+| `NEXT_PUBLIC_API_BASE_URL` | ✅ | Production backend base URL |
+| `NEXT_PUBLIC_API_BASE_URL_LOCALHOST` | ✅ | Local backend base URL |
+| `FRONTEND_URL` | ✅ | Frontend public URL |
+| `HOST` | — | Server bind host (default: `0.0.0.0`) |
+| `PORT` | — | Server port (default: `3000`) |
+| `HTTPS_KEY_PATH` | — | Path to TLS key (for HTTPS mode) |
+| `HTTPS_CERT_PATH` | — | Path to TLS cert (for HTTPS mode) |
+| `DOC_CONVERTER_HOST/PORT` | — | Document converter service address |
+
+---
+
+## 🏗️ Production Build
+
 ```bash
-npm run dev    # Starts development server
-npm run build  # Builds for production  
-npm run preview # Previews production build
+npm run build
+npm run start
 ```
 
-### How to deploy
+Or with Docker — see the root `docker-compose.yml`.
 
-https://nextjs.org/docs/pages/getting-started/deploying
+## 📖 Further Reading
+
+- [Next.js Deployment Docs](https://nextjs.org/docs/pages/getting-started/deploying)
+- [Backend README](../agent_developer/README.md)
