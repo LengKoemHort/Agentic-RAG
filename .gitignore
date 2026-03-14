@@ -1,0 +1,119 @@
+# ========================
+# ML Models (large binary files - do not commit)
+# ========================
+agent_developer/app/models/
+*.bin
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.pkl
+
+# ========================
+# Python / Django
+# ========================
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+parts/
+var/
+sdist/
+wheels/
+.installed.cfg
+lib/
+lib64/
+*.sqlite3
+*.db
+
+# Django
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+media/
+mediafiles/
+staticfiles/
+logdata/
+logs/
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv/
+.env/
+env.bak/
+venv.bak/
+
+# Secrets & environment files
+.env
+.env.dev
+.env.local
+.env.production
+.env.staging
+!.env.example
+
+# ========================
+# Node.js / Next.js
+# ========================
+node_modules/
+.next/
+out/
+build/
+dist/
+.DS_Store
+*.pem
+
+# Next.js build output
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Misc
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Docker
+*.env.docker
+
+# Certificates
+certs/
+
+# Cache
+.cache/
+.parcel-cache/
+
+# Coverage
+coverage/
+.nyc_output/
+
+# Testing
+.pytest_cache/
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
