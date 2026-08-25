@@ -1,6 +1,5 @@
 import unittest
 
-from base.services.agent.rag.planner import QueryPlanner
 from base.services.agent.rag.text_utils import compute_overlap_score, extract_json_object
 
 
@@ -40,10 +39,3 @@ class RagTextUtilsTests(unittest.TestCase):
         self.assertEqual(parsed["intent"], "lookup")
         self.assertEqual(parsed["sub_queries"], [])
         self.assertFalse(parsed["needs_table"])
-
-    def test_dedupe_sub_queries_preserves_order(self):
-        items = ["Loan policy", "loan policy", "  sick leave  ", "sick leave"]
-
-        deduped = QueryPlanner._dedupe_sub_queries(items)
-
-        self.assertEqual(deduped, ["Loan policy", "sick leave"])

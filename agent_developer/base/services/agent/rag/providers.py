@@ -1,8 +1,7 @@
-import uuid
 import base64
 import os
 import logging
-from .services import VectorStoreService, DocumentLoaderService, ResponseGenerationService
+from .services import VectorStoreService, DocumentLoaderService, ResponseGenerationService, HistoryService
 from .config import SUPPORTED_EXTENSIONS
 
 logger = logging.getLogger(__name__)
@@ -14,6 +13,7 @@ class RagProviders:
             self._document_loader = None
             self._vector_store = None
             self._generative_service = None
+            self._history_service = None
     
     @property
     def document_loader(self):
@@ -31,10 +31,17 @@ class RagProviders:
     
     @property
     def generative_service(self):
-        """Lazy initialization of ResponseGenerationService"""
+        """Lazy initialization of ResponseGenerationService (includes LLM)"""
         if self._generative_service is None:
             self._generative_service = ResponseGenerationService()
         return self._generative_service
+
+    @property
+    def history_service(self):
+        """Lazy initialization of HistoryService (lightweight, no LLM)"""
+        if self._history_service is None:
+            self._history_service = HistoryService()
+        return self._history_service
     def upload_file(self, file_id:str, file_base64:str, file_type:str, file_name:str, file_type_id:str):
         """Upload and process document file
         
@@ -139,7 +146,7 @@ class RagProviders:
             if not chunk_ids:
                 print(f"No chunks found for file_id: {file_id} in either {file_type} or inactive collection")
                 # Not an error - document may have already been deleted from vector store
-                history_success = self.generative_service.delete_history(file_id)
+                history_success = self.history_service.delete_history(file_id)
                 return {
                     'success': True,
                     'message': "No chunks found in vector store, history deleted",
@@ -150,7 +157,7 @@ class RagProviders:
             if not success:
                 return {'success': False, 'error': 'Vector Store Deletion Failed'}
             
-            history_success = self.generative_service.delete_history(file_id)
+            history_success = self.history_service.delete_history(file_id)
             return {
                 'success': True,
                 'message': f"File deleted from {collection_to_delete_from} collection and history deleted",
@@ -164,12 +171,12 @@ class RagProviders:
     def deactivate_document(self, file_id: str, file_type: str):
         """Move document to inactive storage"""
         try:
-            if not file_id or file_id is None:
+            if not file_id:
                 return {'success': False, 'error': 'Invalid file_id'}
             success = self.vector_store.deactivate_document(file_id, file_type)
             
             if success:
-                history_success = self.generative_service.deactivate_history(file_id)
+                history_success = self.history_service.deactivate_history(file_id)
                 return {
                     'success': True, 
                     'message': 'Document and related history deactivated successfully',
@@ -184,13 +191,13 @@ class RagProviders:
     def activate_document(self, file_id: str):
         """Restore document from inactive collection"""
         try:
-            if not file_id or file_id is None:
+            if not file_id:
                 return {'success': False, 'error': 'Invalid file_id'}
             success = self.vector_store.activate_document(file_id)
             
             if success:
 
-                history_success = self.generative_service.activate_history(file_id)
+                history_success = self.history_service.activate_history(file_id)
                 
                 return {
                     'success': True, 

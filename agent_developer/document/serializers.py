@@ -7,6 +7,7 @@ from department.models import Department
 from docs_type.models import DocumentType
 
 from .models import Document, DocumentIndexingJob
+from .utils import format_document_date, validate_document_date_range
 
 
 def get_indexing_status_label(
@@ -118,14 +119,22 @@ class DocumentListSerializer(serializers.ModelSerializer):
         return get_indexing_message(obj, latest_job)
 
     def get_effective_date(self, obj):
-        if obj.effective_date and isinstance(obj.effective_date, date):
-            return obj.effective_date.strftime('%d-%m-%Y')
-        return None
+        return format_document_date(obj.effective_date)
 
     def get_expiry_date(self, obj):
-        if obj.expiry_date and isinstance(obj.expiry_date, date):
-            return obj.expiry_date.strftime('%d-%m-%Y')
-        return None
+        return format_document_date(obj.expiry_date)
+
+
+class DocumentSuggestionSerializer(serializers.ModelSerializer):
+    document_type = serializers.SerializerMethodField()
+    file_name = serializers.CharField(source="original_filename")
+
+    class Meta:
+        model = Document
+        fields = ["id", "title", "document_type", "file_name"]
+
+    def get_document_type(self, obj):
+        return obj.type.name if obj.type else None
 
 class DocumentDetailSerializer(serializers.ModelSerializer):
     file_url = serializers.ReadOnlyField()
@@ -167,25 +176,32 @@ class DocumentDetailSerializer(serializers.ModelSerializer):
         return obj.type.name if obj.type else None
 
     def get_effective_date(self, obj):
-        if obj.effective_date and isinstance(obj.effective_date, date):
-            return obj.effective_date.strftime('%d-%m-%Y')
-        return None
+        return format_document_date(obj.effective_date)
 
     def get_expiry_date(self, obj):
-        if obj.expiry_date and isinstance(obj.expiry_date, date):
-            return obj.expiry_date.strftime('%d-%m-%Y')
-        return None
+        return format_document_date(obj.expiry_date)
 
 class DocumentUpdateSerializer(serializers.ModelSerializer):
     department_id = serializers.UUIDField(write_only=True, required=False)
     type_id = serializers.UUIDField(write_only=True, required=False)
     version = serializers.DecimalField(max_digits=10, decimal_places=2, required=False)
-    effective_date = serializers.DateField(required=False)
-    expiry_date = serializers.DateField(required=False)
+    effective_date = serializers.DateField(required=False, input_formats=['%Y-%m-%d', '%d-%m-%Y'])
+    expiry_date = serializers.DateField(required=False, input_formats=['%Y-%m-%d', '%d-%m-%Y'])
 
     class Meta:
         model = Document
         fields = ['title', 'description', 'department_id', 'type_id', 'is_active', 'version', 'effective_date', 'expiry_date']
+
+    def validate(self, attrs):
+        effective_date = attrs.get('effective_date', self.instance.effective_date if self.instance else None)
+        expiry_date = attrs.get('expiry_date', self.instance.expiry_date if self.instance else None)
+
+        try:
+            validate_document_date_range(effective_date, expiry_date)
+        except ValueError as exc:
+            raise serializers.ValidationError({'expiry_date': str(exc)})
+
+        return attrs
 
     def update(self, instance, validated_data):
         if 'title' in validated_data:
@@ -214,8 +230,5 @@ class DocumentUpdateSerializer(serializers.ModelSerializer):
             instance.expiry_date = validated_data['expiry_date']
         instance.save()
         return instance
-
-
-
 
 

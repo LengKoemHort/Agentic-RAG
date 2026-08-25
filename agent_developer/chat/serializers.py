@@ -7,6 +7,38 @@ import json
 import uuid
 # Chat Input
 class ChatInputDetailSerializer(serializers.ModelSerializer):
+    voice_file = serializers.SerializerMethodField()
+
+    def get_voice_file(self, obj):
+        if not obj.voice_file:
+            return None
+
+        try:
+            voice_url = obj.voice_file.url
+        except ValueError:
+            voice_url = None
+
+        if voice_url:
+            if voice_url.startswith(("http://", "https://")):
+                try:
+                    from urllib.parse import urlparse
+                    parsed = urlparse(voice_url)
+                    voice_url = parsed.path
+                except Exception:
+                    voice_url = None
+
+            if voice_url:
+                normalized_url = voice_url if voice_url.startswith("/") else f"/{voice_url}"
+                if normalized_url.startswith("/media/protected/"):
+                    return normalized_url
+
+        voice_name = getattr(obj.voice_file, "name", "")
+        if not voice_name:
+            return None
+
+        normalized_name = voice_name.lstrip("/")
+        return f"/media/protected/{normalized_name}"
+
     class Meta:
         model = ChatInput
         fields = [
@@ -59,7 +91,7 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
             if not pages:
                 return "N/A"
             if len(pages) == 1:
-                return f"p. {pages[0]}"
+                return f"page {pages[0]}"
             ranges = []
             start = pages[0]
             end = pages[0]
@@ -76,7 +108,7 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
                 ranges.append(str(start))
             else:
                 ranges.append(f"{start}-{end}")
-            return f"pp. {', '.join(ranges)}"
+            return f"pages {', '.join(ranges)}"
 
         try:
             answer_data = obj.answer
@@ -99,11 +131,15 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
                         dr = ans.get('document_reference') if 'document_reference' in ans else ans.get('document_references')
                         if isinstance(dr, dict):
                             ref = dr.copy()
+                            if 'html' not in ref:
+                                ref['html'] = dr.get('html') or ans.get('html') or ""
                         elif isinstance(dr, list) and dr:
                             # take first reference when a list is provided
                             first_dr = dr[0]
                             if isinstance(first_dr, dict):
                                 ref = first_dr.copy()
+                                if 'html' not in ref:
+                                    ref['html'] = first_dr.get('html') or dr[0].get('html') or ans.get('html') or ""
                         else:
                             # Fallback to common answer-level doc fields
                             doc_id = ans.get('doc_id') or ans.get('file_id')
@@ -118,6 +154,7 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
                                     'chunks_count': 1,
                                     'max_score': float(answer_score),
                                     'pages': ans.get('pages') if isinstance(ans.get('pages'), list) else ([ans.get('page')] if ans.get('page') is not None else []),
+                                    'html': ans.get('html') or "",
                                 }
                     if ref:
                         # Normalize pages to ints when possible
@@ -158,18 +195,29 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
             # If no per-answer references found, but top-level document_references exist, return them (fallback)
             if isinstance(answer_data, dict) and 'document_references' in answer_data:
                 refs = answer_data.get('document_references', [])
-                # Add scores_str to each reference - handle various field names
                 for ref in refs:
-                    if isinstance(ref, dict) and 'scores_str' not in ref:
-                        max_score = ref.get('max_score') or ref.get('score')
-                        if max_score is not None:
-                            try:
-                                max_score_float = float(max_score)
-                                ref['scores_str'] = f"{max_score_float:.2f}" if max_score_float >= 0 else "N/A"
-                            except (TypeError, ValueError):
+                    if isinstance(ref, dict):
+                        if 'scores_str' not in ref:
+                            max_score = ref.get('max_score') or ref.get('score')
+                            if max_score is not None:
+                                try:
+                                    max_score_float = float(max_score)
+                                    ref['scores_str'] = f"{max_score_float:.2f}" if max_score_float >= 0 else "N/A"
+                                except (TypeError, ValueError):
+                                    ref['scores_str'] = "N/A"
+                            else:
                                 ref['scores_str'] = "N/A"
-                        else:
-                            ref['scores_str'] = "N/A"
+                        if 'page_display' not in ref:
+                            pages = ref.get('pages') or ref.get('page')
+                            if pages:
+                                if isinstance(pages, list):
+                                    ref['page_display'] = format_page_range(pages) if pages else 'N/A'
+                                else:
+                                    ref['page_display'] = f"page {pages}"
+                            else:
+                                ref['page_display'] = 'N/A'
+                        if 'html' not in ref:
+                            ref['html'] = ref.get('html', '') or ""
                 logger.info(f"✓ Found top-level document_references fallback: {len(refs)} references")
                 return refs
 
@@ -203,7 +251,7 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
                     max_score = item.get('max_score') or item.get('score') or 0.0
 
                     if doc_id:
-                        entry = doc_map.get(doc_id, {'doc_id': doc_id, 'file_name': file_name or 'Untitled Document', 'file_url': f"/v/{doc_id}", 'chunks_count': 0, 'max_score': 0.0, 'pages': set()})
+                        entry = doc_map.get(doc_id, {'doc_id': doc_id, 'file_name': file_name or 'Untitled Document', 'file_url': f"/v/{doc_id}", 'chunks_count': 0, 'max_score': 0.0, 'pages': set(), 'html': ''})
                         entry['chunks_count'] = entry.get('chunks_count', 0) + 1
                         try:
                             entry['max_score'] = max(entry.get('max_score', 0.0), float(max_score) if max_score else 0.0)
@@ -213,6 +261,8 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
                             entry['pages'].add(int(p))
                         if file_name:
                             entry['file_name'] = file_name
+                        if item.get('html'):
+                            entry['html'] = item.get('html')
                         doc_map[doc_id] = entry
 
                 if doc_map:
@@ -229,7 +279,8 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
                             'max_score': max_score,
                             'scores_str': scores_str,
                             'pages': pages_sorted,
-                            'page_display': format_page_range(pages_sorted) if pages_sorted else 'N/A'
+                            'page_display': format_page_range(pages_sorted) if pages_sorted else 'N/A',
+                            'html': d.get('html', ''),
                         })
                     logger.info(f"✓ Built {len(refs)} document_references from answers list")
                     return refs
@@ -361,17 +412,24 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
         import logging
         logger = logging.getLogger(__name__)
         
+        logger.info(f"[DEBUG get_suggestions] obj.id={obj.id}, obj.suggestions={obj.suggestions}, type={type(obj.suggestions)}")
+        
         # First check if suggestions are stored directly on the model
         if hasattr(obj, 'suggestions') and obj.suggestions:
+            logger.info(f"✅ Found suggestions directly on model: {obj.suggestions}")
             if isinstance(obj.suggestions, list):
                 return obj.suggestions
             try:
-                return json.loads(obj.suggestions) if isinstance(obj.suggestions, str) else []
-            except Exception:
+                parsed = json.loads(obj.suggestions) if isinstance(obj.suggestions, str) else []
+                logger.info(f"✅ Parsed suggestions from JSON string: {parsed}")
+                return parsed
+            except Exception as e:
+                logger.warning(f"Failed to parse suggestions JSON: {e}")
                 pass
         
         # Fallback: extract from answer JSON
         if not obj.answer:
+            logger.warning(f"No answer field for message {obj.id}")
             return []
         
         try:
@@ -381,11 +439,13 @@ class ChatMessageDetailSerializer(serializers.ModelSerializer):
             
             if isinstance(answer_data, dict) and 'suggestions' in answer_data:
                 suggestions = answer_data.get('suggestions', [])
+                logger.info(f"✅ Extracted suggestions from answer: {suggestions}")
                 if isinstance(suggestions, list):
                     return suggestions
         except Exception as e:
             logger.error(f"Error extracting suggestions: {e}")
         
+        logger.warning(f"❌ No suggestions found for message {obj.id}")
         return []
     
     suggestions = serializers.SerializerMethodField()

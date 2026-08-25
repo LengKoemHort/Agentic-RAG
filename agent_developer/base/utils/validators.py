@@ -35,11 +35,18 @@ class ChatMessageRequest(BaseSchema):
     question: str = Field(default='', max_length=5000)
     session_id: Optional[str] = Field(None, pattern='^[0-9a-f-]*$')
     file_type: Optional[str] = Field(None, max_length=50)
+    document_type: Optional[str] = Field(None, max_length=50)
     input_type: str = Field(default='text', pattern='^(text|voice|file)$')
     voice_file: Optional[Any] = Field(None)  # Allow voice file uploads
     
     class Config:
         extra = 'ignore'  # Ignore extra fields instead of forbid
+
+
+    def __init__(self, **data):
+        if (not data.get("file_type")) and data.get("document_type"):
+            data["file_type"] = data["document_type"]
+        super().__init__(**data)
 
 
 class ChatSessionListParams(BaseSchema):
@@ -58,7 +65,7 @@ class ChatHistoryParams(BaseSchema):
 
 class DocumentUploadRequest(BaseSchema):
     """Schema for document upload"""
-    title: str = Field(..., min_length=1, max_length=255)
+    title: str = Field(..., min_length=1)
     document_type_id: Optional[UUID] = Field(None)
     type_id: Optional[UUID] = Field(None)
     department_id: Optional[UUID] = Field(None)

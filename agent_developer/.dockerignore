@@ -1,0 +1,19 @@
+.env
+.env.*
+env_prod
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+node_modules/
+logs/
+mediafiles/
+staticfiles/
+*.log
+.DS_Store
+# Model weights and certs are supplied via volume mounts at runtime,
+# never baked into the image.
+app/models/
+certs/

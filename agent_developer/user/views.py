@@ -7,6 +7,8 @@ from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework import status
 from django.contrib.auth import authenticate
+from django.views.decorators.csrf import csrf_exempt
+from django.utils.decorators import method_decorator
 from rest_framework_simplejwt.tokens import RefreshToken
 from .serializers import LoginSerializer
 from base.utils import error_response, success_response
@@ -17,6 +19,7 @@ from user.group_sync import sync_ldap_user_groups
 import ldap
 from datetime import datetime, timezone
 
+@method_decorator(csrf_exempt, name='dispatch')
 class LdapOrBackendLoginView(APIView):
     permission_classes = [AllowAny]
 
@@ -86,6 +89,7 @@ class LdapOrBackendLoginView(APIView):
             )
         return error_response(message="Your password is incorrect or this account doesn't exist. Please check and try again", status_code=status.HTTP_401_UNAUTHORIZED)
 
+@method_decorator(csrf_exempt, name='dispatch')
 class TokenRefreshView(TokenRefreshView):
     permission_classes = [AllowAny]
     def post(self, request, *args, **kwargs):
@@ -200,9 +204,6 @@ class UpdateAvatarView(APIView):
             message="Avatar updated successfully",
             data=user_serializer.data
         )
-
-
-
 
 
 

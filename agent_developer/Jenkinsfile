@@ -1,0 +1,255 @@
+// Backend CI/CD pipeline: lint -> test -> security scan -> build & push once
+// -> auto-deploy to UAT -> manual-approval-gated promote of the SAME image
+// tag to production. UAT and production run on the same host
+// (192.168.106.129, see ../ip_port.md) as two separate Compose projects,
+// distinguished only by which .env/port each deploy directory has -- see
+// docker-compose.deploy.yml's header comment for the exact values.
+// Requires a Jenkins agent (or, on a single-box setup, the built-in node)
+// labeled 'gpu-docker' for the deploy stages; other stages run on any
+// Docker-capable agent. See CI_CD_SETUP.md in ~/Desktop/CI_CD for one-time
+// Jenkins/GitLab wiring (kept out of this repo, deliberately).
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    environment {
+        // TODO: point these at your actual GitLab instance/project once created.
+        REGISTRY       = 'registry.gitlab.example.com'  // TODO: your GitLab instance host
+        IMAGE_NAME     = 'mis/bi/smartdoc/webapi'
+        REGISTRY_IMAGE = "${REGISTRY}/${IMAGE_NAME}"
+        // Jenkins credential ID for a GitLab Deploy Token (read_registry + write_registry).
+        REGISTRY_CREDS = 'gitlab-registry-webapi'
+        TEST_TAG       = "build-${env.BUILD_NUMBER}"
+        TEST_NETWORK   = "docbot-be-test-${env.BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_SHORT_SHA = sh(script: 'git rev-parse --short=8 HEAD', returnStdout: true).trim()
+                }
+                stash name: 'compose-files', includes: 'docker-compose.deploy.yml'
+            }
+        }
+
+        stage('Lint') {
+            steps {
+                sh '''
+                    docker run --rm -v "$PWD":/src -w /src python:3.11-slim \
+                        sh -c "pip install --quiet ruff && ruff check . && ruff format --check ."
+                '''
+            }
+        }
+
+        stage('Build test image') {
+            steps {
+                sh "docker build -t ${REGISTRY_IMAGE}:${TEST_TAG} ."
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh '''
+                    docker network create "$TEST_NETWORK"
+                    docker run -d --name "pg-$BUILD_NUMBER" --network "$TEST_NETWORK" \
+                        -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=postgres \
+                        postgres:15
+                    docker run -d --name "redis-$BUILD_NUMBER" --network "$TEST_NETWORK" redis:alpine
+
+                    ready=0
+                    for i in $(seq 1 30); do
+                        if docker exec "pg-$BUILD_NUMBER" pg_isready -U postgres >/dev/null 2>&1; then ready=1; break; fi
+                        sleep 2
+                    done
+                    if [ "$ready" != "1" ]; then echo "Postgres did not become ready"; exit 1; fi
+
+                    docker run --rm --network "$TEST_NETWORK" \
+                        --entrypoint python \
+                        -e DB_HOST="pg-$BUILD_NUMBER" -e DB_PORT=5432 -e DB_USER=postgres -e DB_PASSWORD=postgres -e DB_DATABASE=postgres \
+                        -e CELERY_BROKER_URL="redis://redis-$BUILD_NUMBER:6379/0" -e CELERY_RESULT_BACKEND="redis://redis-$BUILD_NUMBER:6379/1" \
+                        -e SECRET_KEY=ci-test-secret-key -e DEBUG=False -e DJANGO_ALLOWED_HOSTS=* \
+                        "${REGISTRY_IMAGE}:${TEST_TAG}" manage.py test
+                '''
+            }
+            post {
+                always {
+                    sh '''
+                        docker rm -f "pg-$BUILD_NUMBER" "redis-$BUILD_NUMBER" >/dev/null 2>&1 || true
+                        docker network rm "$TEST_NETWORK" >/dev/null 2>&1 || true
+                    '''
+                }
+            }
+        }
+
+        stage('Security scan') {
+            parallel {
+                stage('bandit') {
+                    steps {
+                        sh '''
+                            docker run --rm -v "$PWD":/src -w /src python:3.11-slim \
+                                sh -c "pip install --quiet bandit && bandit -r . -x ./app/models,./certs -ll"
+                        '''
+                    }
+                }
+                stage('pip-audit') {
+                    steps {
+                        sh '''
+                            docker run --rm -v "$PWD":/src -w /src python:3.11-slim \
+                                sh -c "pip install --quiet pip-audit && pip-audit -r requirements.txt"
+                        '''
+                    }
+                }
+                stage('gitleaks') {
+                    steps {
+                        sh 'docker run --rm -v "$PWD":/repo zricethezav/gitleaks:latest detect --source=/repo --no-git -v'
+                    }
+                }
+                stage('trivy') {
+                    steps {
+                        sh '''
+                            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image \
+                                --severity HIGH,CRITICAL --exit-code 1 "${REGISTRY_IMAGE}:${TEST_TAG}"
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Build & push') {
+            when { branch 'main' }
+            steps {
+                withCredentials([usernamePassword(credentialsId: env.REGISTRY_CREDS, usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                    sh '''
+                        docker tag "${REGISTRY_IMAGE}:${TEST_TAG}" "${REGISTRY_IMAGE}:${GIT_SHORT_SHA}"
+                        echo "$REG_PASS" | docker login "$REGISTRY" -u "$REG_USER" --password-stdin
+                        docker push "${REGISTRY_IMAGE}:${GIT_SHORT_SHA}"
+                    '''
+                    // Deliberately not tagging/pushing `:latest`: it would be
+                    // overwritten by every build, including ones that later fail
+                    // their health check -- each environment's own `.last_good_tag`
+                    // (written only after that environment's health check passes,
+                    // see deployBackend below) is the source of truth for rollback.
+                    // This same pushed tag is what both UAT and production deploy --
+                    // it is never rebuilt between the two.
+                }
+            }
+        }
+
+        stage('Deploy to UAT') {
+            when { branch 'main' }
+            agent { label 'gpu-docker' }
+            steps {
+                unstash 'compose-files'
+                script {
+                    deployBackend('UAT', 'agent_developer_dev', '/opt/docbot/agent_developer_dev', '8001')
+                }
+            }
+        }
+
+        stage('Promote to production approval') {
+            when { branch 'main' }
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: "${env.GIT_SHORT_SHA} is live on UAT (port 8001). Promote it to production (port 8000)?"
+                }
+            }
+        }
+
+        stage('Promote to production') {
+            when { branch 'main' }
+            agent { label 'gpu-docker' }
+            steps {
+                unstash 'compose-files'
+                script {
+                    deployBackend('production', 'agent_developer', '/opt/docbot/agent_developer', '8000')
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            sh 'docker rmi "${REGISTRY_IMAGE}:${TEST_TAG}" >/dev/null 2>&1 || true'
+        }
+    }
+}
+
+// Shared by both deploy stages -- only what differs between UAT and
+// production (Compose project name, deploy directory, host health-check
+// port) is passed in; everything else (image tag, registry credentials,
+// rollback logic) is identical. deployDir must already exist on the host
+// with a real .env in it (see CI_CD_SETUP.md) -- this never touches that
+// file, it only refreshes docker-compose.deploy.yml and the running image.
+// Always run docker-compose.deploy.yml ALONE, never merged with
+// docker-compose.yml via multiple -f flags -- see that file's header comment.
+def deployBackend(envLabel, composeProject, deployDir, healthPort) {
+    withEnv([
+        "DEPLOY_ENV=${envLabel}",
+        "COMPOSE_PROJECT=${composeProject}",
+        "DEPLOY_DIR=${deployDir}",
+        "HEALTH_PORT=${healthPort}",
+    ]) {
+        withCredentials([usernamePassword(credentialsId: env.REGISTRY_CREDS, usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+            sh '''
+                echo "$REG_PASS" | docker login "$REGISTRY" -u "$REG_USER" --password-stdin
+
+                mkdir -p "$DEPLOY_DIR"
+                cp docker-compose.deploy.yml "$DEPLOY_DIR/"
+                cd "$DEPLOY_DIR"
+
+                PREV_TAG=""
+                if [ -f .last_good_tag ]; then PREV_TAG=$(cat .last_good_tag); fi
+
+                export REGISTRY_IMAGE="${REGISTRY_IMAGE}"
+                export IMAGE_TAG="${GIT_SHORT_SHA}"
+
+                docker compose -p "$COMPOSE_PROJECT" -f docker-compose.deploy.yml pull
+                docker compose -p "$COMPOSE_PROJECT" -f docker-compose.deploy.yml run --rm web python manage.py migrate --noinput
+                docker compose -p "$COMPOSE_PROJECT" -f docker-compose.deploy.yml up -d
+
+                ok=0
+                for i in $(seq 1 15); do
+                    if curl -sf "http://127.0.0.1:${HEALTH_PORT}/health/" >/dev/null; then ok=1; break; fi
+                    sleep 4
+                done
+
+                if [ "$ok" = "1" ]; then
+                    echo "${IMAGE_TAG}" > .last_good_tag
+                    echo "[$DEPLOY_ENV] deploy of ${IMAGE_TAG} succeeded."
+                    exit 0
+                fi
+
+                echo "[$DEPLOY_ENV] health check failed after deploying ${IMAGE_TAG}"
+
+                if [ -z "$PREV_TAG" ]; then
+                    echo "[$DEPLOY_ENV] no previous known-good tag recorded -- nothing to roll back to. Manual intervention required."
+                    exit 1
+                fi
+
+                echo "[$DEPLOY_ENV] rolling back to ${PREV_TAG}"
+                export IMAGE_TAG="${PREV_TAG}"
+                docker compose -p "$COMPOSE_PROJECT" -f docker-compose.deploy.yml up -d
+
+                rollback_ok=0
+                for i in $(seq 1 15); do
+                    if curl -sf "http://127.0.0.1:${HEALTH_PORT}/health/" >/dev/null; then rollback_ok=1; break; fi
+                    sleep 4
+                done
+
+                if [ "$rollback_ok" = "1" ]; then
+                    echo "[$DEPLOY_ENV] rollback to ${PREV_TAG} succeeded; the new build did not deploy."
+                else
+                    echo "[$DEPLOY_ENV] rollback to ${PREV_TAG} ALSO failed -- service may be down, manual intervention required."
+                fi
+                exit 1
+            '''
+        }
+    }
+}

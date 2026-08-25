@@ -37,19 +37,31 @@ from .celerybeat_schedule import CELERY_BEAT_SCHEDULE
 load_environment()
 logger = logging.getLogger(__name__)
 
-
-def env_bool(key: str, default: bool = False) -> bool:
-    return os.environ.get(key, str(default)).lower() in {"1", "true", "yes", "on"}
-
-
-def env_int(key: str, default: int) -> int:
+def env_bool(key: str, default: bool | None = None) -> bool:
     value = os.environ.get(key)
-    return int(value) if value not in (None, "") else default
+    if value is None:
+        if default is not None:
+            return default
+        raise KeyError(f"Environment variable '{key}' is not set")
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
-def env_float(key: str, default: float) -> float:
+def env_int(key: str, default: int | None = None) -> int:
     value = os.environ.get(key)
-    return float(value) if value not in (None, "") else default
+    if value not in (None, ""):
+        return int(value)
+    if default is not None:
+        return default
+    raise KeyError(f"Environment variable '{key}' is not set")
+
+
+def env_float(key: str, default: float | None = None) -> float:
+    value = os.environ.get(key)
+    if value not in (None, ""):
+        return float(value)
+    if default is not None:
+        return default
+    raise KeyError(f"Environment variable '{key}' is not set")
 
 
 def env_list(key: str, default: List[str] | None = None) -> List[str]:
@@ -89,7 +101,7 @@ PROJECT_ROOT = BASE_DIR.parent
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.environ.get("SECRET_KEY")  # required — set in .env.dev
 
-DEBUG = env_bool("DEBUG", False)
+DEBUG = env_bool("DEBUG")
 
 # ---------------------------------------------------------------------------
 # Host & Origin Configuration for nginx deployments
@@ -138,7 +150,7 @@ AUTHENTICATION_BACKENDS = [
 ]
 
 LDAP_AUTH_ENABLED = (
-    os.environ.get("ENABLE_LDAP_AUTH", "True").lower() == "true"
+    os.environ.get("ENABLE_LDAP_AUTH").lower() == "true"
     and LDAP_AUTH_DEPENDENCIES_AVAILABLE
 )
 
@@ -150,6 +162,7 @@ SILENCED_SYSTEM_CHECKS = ["security.W019"]
 
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
+    'app.core.middleware.RequestIDMiddleware',
     'base.middleware.TraceIDMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
@@ -163,12 +176,13 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "base.middleware.CustomErrorHandlerMiddleware",
     "base.middlewares.connection_reset_middleware.ConnectionResetMiddleware",
+    "base.middlewares.active_users_middleware.ActiveUsersMiddleware",
 ]
 
 # Proxy header configuration for nginx reverse proxy
 SECURE_PROXY_SSL_HEADER = (
-    os.environ.get("SECURE_PROXY_SSL_HEADER_NAME", "HTTP_X_FORWARDED_PROTO"),
-    os.environ.get("SECURE_PROXY_SSL_HEADER_VALUE", "https"),
+    os.environ.get("SECURE_PROXY_SSL_HEADER_NAME"),
+    os.environ.get("SECURE_PROXY_SSL_HEADER_VALUE"),
 )
 USE_X_FORWARDED_HOST = True
 USE_X_FORWARDED_PORT = True
@@ -182,9 +196,11 @@ USE_X_FORWARDED_PORT = True
 CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS")
 
 # CSRF Cookie settings for HTTPS/reverse proxy
-CSRF_COOKIE_SECURE = env_bool("CSRF_COOKIE_SECURE", False)
+CSRF_COOKIE_SECURE = env_bool("CSRF_COOKIE_SECURE")
 CSRF_COOKIE_HTTPONLY = False  # Must be False for JavaScript to read CSRF token
 CSRF_COOKIE_SAMESITE = 'Lax'
+
+SESSION_COOKIE_SECURE = env_bool("SESSION_COOKIE_SECURE")
 
 # CORS configuration
 # CORS_ALLOWED_ORIGINS should be a space-separated string of allowed origins in your .env file.
@@ -192,7 +208,7 @@ CSRF_COOKIE_SAMESITE = 'Lax'
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
 
 # Set to True to allow cookies and credentials in cross-origin requests.
-CORS_ALLOW_CREDENTIALS = env_bool("CORS_ALLOW_CREDENTIALS", True)
+CORS_ALLOW_CREDENTIALS = env_bool("CORS_ALLOW_CREDENTIALS")
 
 # In development mode (DEBUG=True), allow all origins for CORS requests.
 # This is useful for local testing and development, but should NOT be enabled in production.
@@ -200,7 +216,7 @@ CORS_ALLOW_CREDENTIALS = env_bool("CORS_ALLOW_CREDENTIALS", True)
 if DEBUG:
     CORS_ALLOW_ALL_ORIGINS = True
 else:
-    CORS_ALLOW_ALL_ORIGINS = env_bool("CORS_ALLOW_ALL_ORIGINS", False)
+    CORS_ALLOW_ALL_ORIGINS = env_bool("CORS_ALLOW_ALL_ORIGINS")
 
 ROOT_URLCONF = 'app.core.urls'
 
@@ -225,54 +241,57 @@ WSGI_APPLICATION = 'app.core.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
-DB_ENGINE = os.environ.get("DB_ENGINE", "django.db.backends.sqlite3")
-DB_NAME = os.environ.get("DB_DATABASE", str(PROJECT_ROOT / "db.sqlite3"))
-
-if DB_ENGINE == "django.db.backends.sqlite3":
-    DATABASES = {
-        "default": {
-            "ENGINE": DB_ENGINE,
-            "NAME": DB_NAME,
-        }
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ.get("DB_DATABASE"),
+        "USER": os.environ.get("DB_USER"),
+        "PASSWORD": os.environ.get("DB_PASSWORD"),
+        "HOST": os.environ.get("DB_HOST"),
+        "PORT": os.environ.get("DB_PORT"),
+        "CONN_MAX_AGE": int(os.environ.get("DB_CONN_MAX_AGE", "300")),
+        "CONN_HEALTH_CHECKS": True,
+        "OPTIONS": {
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        },
     }
-else:
-    DATABASES = {
-        "default": {
-            "ENGINE": DB_ENGINE,
-            "NAME": DB_NAME,
-            "USER": os.environ.get("DB_USER", ""),
-            "PASSWORD": os.environ.get("DB_PASSWORD", ""),
-            "HOST": os.environ.get("DB_HOST", ""),
-            "PORT": os.environ.get("DB_PORT", ""),
-        }
-    }
+}
 
-CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", "")
+CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL")
 CELERY_RESULT_EXTENDED = True
-CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", "django-db")
+CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND")
+CELERY_BEAT_SCHEDULE_FILENAME = os.environ.get("CELERY_BEAT_SCHEDULE_FILENAME", "celerybeat-schedule.db")
+CELERY_TASK_TRACK_STARTED = True
+CELERY_RESULT_EXPIRES = 3600
 
 # Qdrant Vector Database
-QDRANT_HOST = os.environ.get("QDRANT_HOST", "")
-QDRANT_PORT = env_int("QDRANT_PORT", 0)
+QDRANT_HOST = os.environ.get("QDRANT_HOST")
+QDRANT_PORT = env_int("QDRANT_PORT")
 
-CHROMA_HOST = os.environ.get("CHROMA_HOST", "")
-CHROMA_PORT = env_int("CHROMA_PORT", 0)
-
-DJANGO_HOST_URL = os.environ.get("DJANGO_HOST_URL", "")
-DOC_CONVERTER_URL = os.environ.get("DOC_CONVERTER_URL", "")
+DJANGO_HOST_URL = os.environ.get("DJANGO_HOST_URL")
+DOC_CONVERTER_URL = os.environ.get("DOC_CONVERTER_URL")
 
 # Model / embedding paths
-BGE_M3_MODEL_PATH = os.environ.get("BGE_M3_MODEL_PATH", "")
-RERANKER_MODEL_PATH = os.environ.get("RERANKER_MODEL_PATH", "")
+BGE_M3_MODEL_PATH = os.environ.get("BGE_M3_MODEL_PATH")
+RERANKER_MODEL_PATH = os.environ.get("RERANKER_MODEL_PATH")
 
 # Ollama LLM Configuration
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "")
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL")
+OLLAMA_NUM_CTX = env_int("OLLAMA_NUM_CTX")
+OLLAMA_NUM_PREDICT = env_int("OLLAMA_NUM_PREDICT")
+OLLAMA_TEMPERATURE = env_float("OLLAMA_TEMPERATURE")
+OLLAMA_FOLLOWUP_RETRY_COOLDOWN_SEC = env_int("OLLAMA_FOLLOWUP_RETRY_COOLDOWN_SEC")
+OLLAMA_FOLLOWUP_NUM_CTX = env_int("OLLAMA_FOLLOWUP_NUM_CTX")
+OLLAMA_FOLLOWUP_NUM_PREDICT = env_int("OLLAMA_FOLLOWUP_NUM_PREDICT")
 
 # RAG Configuration
 # Set to True to use Generative RAG (LLM generates answers from context)
 # Set to False to use Extractive RAG (return formatted document chunks directly)
-USE_GENERATIVE_RAG = env_bool("USE_GENERATIVE_RAG", True)
+USE_GENERATIVE_RAG = env_bool("USE_GENERATIVE_RAG")
 
 
 # Password validation
@@ -297,13 +316,13 @@ AUTH_PASSWORD_VALIDATORS = [
 # Internationalization
 # https://docs.djangoproject.com/en/5.2/topics/i18n/
 
-LANGUAGE_CODE = os.environ.get("LANGUAGE_CODE", "en-us")
+LANGUAGE_CODE = os.environ.get("LANGUAGE_CODE")
 
-TIME_ZONE = os.environ.get("TIME_ZONE", "Asia/Phnom_Penh")
+TIME_ZONE = os.environ.get("TIME_ZONE")
 
-USE_I18N = env_bool("USE_I18N", False)
+USE_I18N = env_bool("USE_I18N")
 
-USE_TZ = env_bool("USE_TZ", True)
+USE_TZ = env_bool("USE_TZ")
 
 AUTH_USER_MODEL = "user.User"
 
@@ -311,22 +330,25 @@ AUTH_USER_MODEL = "user.User"
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
 STATIC_URL = "/static/"
-STATIC_ROOT = Path(os.environ.get("STATIC_ROOT", ""))
+STATIC_ROOT = Path(os.environ.get("STATIC_ROOT"))
 STATICFILES_FINDERS = [
     "django.contrib.staticfiles.finders.FileSystemFinder",
     "django.contrib.staticfiles.finders.AppDirectoriesFinder",
 ]
 
-# WhiteNoise configuration for serving static files in production
-STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
+# WhiteNoise configuration for serving static files
+if DEBUG:
+    STATICFILES_STORAGE = "whitenoise.storage.CompressedStaticFilesStorage"
+else:
+    STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 
-MEDIA_URL = os.environ.get("MEDIA_URL", "")
-MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT", ""))
+MEDIA_URL = os.environ.get("MEDIA_URL")
+MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT"))
 
 # File upload settings for large files
-FILE_UPLOAD_MAX_MEMORY_SIZE = env_int("FILE_UPLOAD_MAX_MEMORY_SIZE", 100 * 1024 * 1024)
-DATA_UPLOAD_MAX_MEMORY_SIZE = env_int("DATA_UPLOAD_MAX_MEMORY_SIZE", 2000 * 1024 * 1024)
-FILE_UPLOAD_CHUNK_SIZE = env_int("FILE_UPLOAD_CHUNK_SIZE", 2621440)
+FILE_UPLOAD_MAX_MEMORY_SIZE = env_int("FILE_UPLOAD_MAX_MEMORY_SIZE")
+DATA_UPLOAD_MAX_MEMORY_SIZE = env_int("DATA_UPLOAD_MAX_MEMORY_SIZE")
+FILE_UPLOAD_CHUNK_SIZE = env_int("FILE_UPLOAD_CHUNK_SIZE")
 
 # Use temporary file handler for streaming uploads to avoid memory issues
 FILE_UPLOAD_HANDLERS = [
@@ -358,52 +380,75 @@ REST_FRAMEWORK = {
 }
 from datetime import timedelta
 SIMPLE_JWT = {
-    'ACCESS_TOKEN_LIFETIME': timedelta(minutes=60),
+    'ACCESS_TOKEN_LIFETIME': timedelta(days=1),
     'SLIDING_TOKEN_REFRESH_LIFETIME': timedelta(days=1),
     'SLIDING_TOKEN_LIFETIME': timedelta(days=30),
     'SLIDING_TOKEN_REFRESH_LIFETIME_LATE_USER': timedelta(days=1),
     'SLIDING_TOKEN_LIFETIME_LATE_USER': timedelta(days=30),
     'ROTATE_REFRESH_TOKENS': True,
 }
-LOG_LEVEL = os.environ.get("LOG_LEVEL", "DEBUG" if DEBUG else "INFO").upper()
+LOG_LEVEL = os.environ.get("LOG_LEVEL").upper()
+
+# Ensure logs/ dir exists before the file handler is created
+_LOG_DIR = BASE_DIR / 'logs'
+_LOG_DIR.mkdir(exist_ok=True)
+
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'formatters': {
+        # Clean text (no ANSI) — what Promtail reads and Loki stores
+        'file': {
+            'format': '[%(levelname)-8s] %(name)s:%(lineno)d - %(message)s',
+        },
+    },
     'handlers': {
         'console': {
             'class': 'logging.StreamHandler',
         },
+        'file': {
+            'class': 'logging.handlers.RotatingFileHandler',
+            'filename': str(_LOG_DIR / 'app.log'),
+            'maxBytes': 10 * 1024 * 1024,  # 10 MB
+            'backupCount': 5,
+            'formatter': 'file',
+            'encoding': 'utf-8',
+        },
     },
     'root': {
-        'handlers': ['console'],
+        'handlers': ['console', 'file'],
         'level': LOG_LEVEL,
     },
     'loggers': {
-        'django_auth_ldap': {'handlers': ['console'], 'level': LOG_LEVEL, 'propagate': False},
-        'ldap': {'handlers': ['console'], 'level': LOG_LEVEL, 'propagate': False},
+        'django_auth_ldap': {'handlers': ['console', 'file'], 'level': LOG_LEVEL, 'propagate': False},
+        'ldap':             {'handlers': ['console', 'file'], 'level': LOG_LEVEL, 'propagate': False},
+        # Captures every HTTP request line from runserver
+        'django.server':    {'handlers': ['console', 'file'], 'level': 'INFO',     'propagate': False},
+        'httpx':            {'handlers': ['console', 'file'], 'level': 'WARNING',  'propagate': False},
+        'httpcore':         {'handlers': ['console', 'file'], 'level': 'WARNING',  'propagate': False},
     },
 }
 
 
 # LDAP server
 # https://django-auth-ldap.readthedocs.io/en/latest/
-AUTH_LDAP_SERVER_URI = os.environ.get("AUTH_LDAP_SERVER_URI", "")
-AUTH_LDAP_BIND_DN = os.environ.get("AUTH_LDAP_BIND_DN", "")
-AUTH_LDAP_BIND_PASSWORD = os.environ.get("AUTH_LDAP_BIND_PASSWORD", "")
+AUTH_LDAP_SERVER_URI = os.environ.get("AUTH_LDAP_SERVER_URI")
+AUTH_LDAP_BIND_DN = os.environ.get("AUTH_LDAP_BIND_DN")
+AUTH_LDAP_BIND_PASSWORD = os.environ.get("AUTH_LDAP_BIND_PASSWORD")
 
 # CRITICAL: Connection options for Active Directory
 # These options fix "bind must be completed on connection" errors
 AUTH_LDAP_CONNECTION_OPTIONS = {
     ldap.OPT_REFERRALS: 0,                    # Disable referrals (AD-specific)
     ldap.OPT_PROTOCOL_VERSION: ldap.VERSION3, # Use LDAP v3
-    ldap.OPT_NETWORK_TIMEOUT: env_float("AUTH_LDAP_NETWORK_TIMEOUT", 5.0),
+    ldap.OPT_NETWORK_TIMEOUT: env_float("AUTH_LDAP_NETWORK_TIMEOUT"),
 }
 
 # Search entire domain (users can be in various OUs)
 AUTH_LDAP_USER_SEARCH = LDAPSearch(
-    os.environ.get("AUTH_LDAP_USER_BASE_DN", ""),
+    os.environ.get("AUTH_LDAP_USER_BASE_DN"),
     ldap.SCOPE_SUBTREE,
-    os.environ.get("AUTH_LDAP_USER_SEARCH_FILTER", "(|(sAMAccountName=%(user)s)(mail=%(user)s))"),
+    os.environ.get("AUTH_LDAP_USER_SEARCH_FILTER"),
 )
 
 # PERFORMANCE: Scope group search to the app-specific OU only (not full domain).
@@ -412,49 +457,49 @@ AUTH_LDAP_USER_SEARCH = LDAPSearch(
 #   OU=AppGroups,DC=amkcambodia,DC=com
 # Only groups relevant to this application should live there.
 AUTH_LDAP_GROUP_SEARCH = LDAPSearch(
-    os.environ.get("AUTH_LDAP_GROUP_BASE_DN", ""),
+    os.environ.get("AUTH_LDAP_GROUP_BASE_DN"),
     ldap.SCOPE_SUBTREE,
-    os.environ.get("AUTH_LDAP_OBJECT_CLASS_FOR_USER_ROLE", "(objectClass=group)"),
+    os.environ.get("AUTH_LDAP_OBJECT_CLASS_FOR_USER_ROLE"),
 )
 
 AUTH_LDAP_GROUP_TYPE = ActiveDirectoryGroupType()
 
 # Map AD attributes to Django user fields
 AUTH_LDAP_USER_ATTR_MAP = {
-    "username": os.environ.get("AUTH_LDAP_USERNAME_ATTR", "sAMAccountName"),  # AD username
-    "first_name": os.environ.get("AUTH_LDAP_FIRST_NAME_ATTR", "givenName"),
-    "last_name": os.environ.get("AUTH_LDAP_LAST_NAME_ATTR", "sn"),
-    "email": os.environ.get("AUTH_LDAP_EMAIL_ATTR", "mail"),
+    "username": os.environ.get("AUTH_LDAP_USERNAME_ATTR"),
+    "first_name": os.environ.get("AUTH_LDAP_FIRST_NAME_ATTR"),
+    "last_name": os.environ.get("AUTH_LDAP_LAST_NAME_ATTR"),
+    "email": os.environ.get("AUTH_LDAP_EMAIL_ATTR"),
 }
 
 # Group-based permissions
 AUTH_LDAP_USER_FLAGS_BY_GROUP = {
-    "is_superuser": os.environ.get("AUTH_LDAP_SUPERUSER_GROUP", ""),
-    "is_staff": os.environ.get("AUTH_LDAP_STAFF_GROUP", os.environ.get("AUTH_LDAP_SUPERUSER_GROUP", "")),
+    "is_superuser": os.environ.get("AUTH_LDAP_SUPERUSER_GROUP"),
+    "is_staff": os.environ.get("AUTH_LDAP_STAFF_GROUP"),
 }
 
 # PERFORMANCE: Only mirror the specific app groups (Admin, User, etc.) — NOT all 20,000 user groups.
 # List only the CN values of groups that should be synced to Django.
-_ldap_mirror_groups_env = os.environ.get("AUTH_LDAP_MIRROR_GROUPS", "")
+_ldap_mirror_groups_env = os.environ.get("AUTH_LDAP_MIRROR_GROUPS")
 AUTH_LDAP_MIRROR_GROUPS = (
     [g.strip() for g in _ldap_mirror_groups_env.split(",") if g.strip()]
     if _ldap_mirror_groups_env
     else True  # fallback: mirror all (only safe if GROUP_BASE_DN is already narrowed)
 )
 
-AUTH_LDAP_ALWAYS_UPDATE_USER = env_bool("AUTH_LDAP_ALWAYS_UPDATE_USER", True)
-AUTH_LDAP_FIND_GROUP_PERMS = env_bool("AUTH_LDAP_FIND_GROUP_PERMS", True)
+AUTH_LDAP_ALWAYS_UPDATE_USER = env_bool("AUTH_LDAP_ALWAYS_UPDATE_USER")
+AUTH_LDAP_FIND_GROUP_PERMS = env_bool("AUTH_LDAP_FIND_GROUP_PERMS")
 
 # PERFORMANCE: Cache LDAP lookups so repeated logins don't re-query AD.
 # 3600 = 1 hour. Increase if AD data changes infrequently.
-AUTH_LDAP_CACHE_TIMEOUT = env_int("AUTH_LDAP_CACHE_TIMEOUT", 3600)
+AUTH_LDAP_CACHE_TIMEOUT = env_int("AUTH_LDAP_CACHE_TIMEOUT")
 
 # LDAP Group to Django Permission Group Mapping
 AUTH_LDAP_GROUP_TO_DJANGO_GROUP_MAP = {
-    os.environ.get("AUTH_LDAP_ADMIN_GROUP_NAME", "admin"): os.environ.get("AUTH_LDAP_DJANGO_ADMIN_GROUP", "Admin"),
+    os.environ.get("AUTH_LDAP_ADMIN_GROUP_NAME"): os.environ.get("AUTH_LDAP_DJANGO_ADMIN_GROUP"),
 }
 # LDAP admin group name (case-insensitive matching)
-AUTH_LDAP_ADMIN_GROUP_NAME = os.environ.get("AUTH_LDAP_ADMIN_GROUP_NAME", "admin")
+AUTH_LDAP_ADMIN_GROUP_NAME = os.environ.get("AUTH_LDAP_ADMIN_GROUP_NAME")
 # Django groups to assign (must exist in Django)
-AUTH_LDAP_DJANGO_ADMIN_GROUP = os.environ.get("AUTH_LDAP_DJANGO_ADMIN_GROUP", "Admin")
-AUTH_LDAP_DJANGO_USER_GROUP = os.environ.get("AUTH_LDAP_DJANGO_USER_GROUP", "User")
+AUTH_LDAP_DJANGO_ADMIN_GROUP = os.environ.get("AUTH_LDAP_DJANGO_ADMIN_GROUP")
+AUTH_LDAP_DJANGO_USER_GROUP = os.environ.get("AUTH_LDAP_DJANGO_USER_GROUP")

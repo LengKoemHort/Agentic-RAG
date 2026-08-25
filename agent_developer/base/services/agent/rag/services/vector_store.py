@@ -5,15 +5,18 @@ from qdrant_client.http import models
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.http.models import Distance, VectorParams, SparseVectorParams, SparseIndexParams, SparseVector
 import os
-import torch
 import numpy as np
-from typing import List, Dict, Tuple, Optional
+import threading
+from typing import List, Dict, Tuple
 from django.conf import settings
 import logging
 import traceback
 import uuid
 import hashlib
 import time
+import markdown as py_markdown
+import re
+from ..config import EMBED_BATCH_SIZE, QDRANT_UPSERT_BATCH_SIZE
 
 # Set up logging
 logging.basicConfig(level=logging.DEBUG)
@@ -31,8 +34,6 @@ except ImportError:
 
 qdrant_host = settings.QDRANT_HOST
 qdrant_port = settings.QDRANT_PORT
-EMBED_BATCH_SIZE = 64
-QDRANT_UPSERT_BATCH_SIZE = 128
 
 def detect_lang_quick(text: str) -> str:
     """Lightweight script heuristic: returns km, en, or multi."""
@@ -54,6 +55,50 @@ def build_language_filter_values(query_language: str | None) -> List[str] | None
     if query_language == "multi":
         return None
     return [query_language, "multi"]
+
+
+def _ensure_chunk_html(html_value: str, fallback_text: str) -> str:
+    html = (html_value or "").strip()
+    text = (fallback_text or "").strip()
+
+    def render_markdown_html(markdown_text: str) -> str:
+        return py_markdown.markdown(
+            markdown_text,
+            extensions=["tables", "sane_lists", "nl2br"],
+            output_format="html5",
+        )
+
+    def html_has_meaningful_text(html_text: str) -> bool:
+        plain = re.sub(r"<[^>]+>", " ", html_text or "")
+        plain = re.sub(r"\s+", " ", plain).strip()
+        return bool(plain)
+
+    if html:
+        # Legacy payloads sometimes stored only an image fragment (<img>) in html.
+        # In that case, rebuild full HTML from markdown/text and append the image fragment.
+        if not text:
+            return html
+        if html_has_meaningful_text(html):
+            return html
+        try:
+            rebuilt = render_markdown_html(text)
+            if "<img" in html.lower() and html not in rebuilt:
+                rebuilt = f"{rebuilt}\n{html}".strip()
+            return rebuilt
+        except Exception:
+            logger.warning("Failed to rebuild chunk HTML from markdown; using stored html fragment")
+            return html
+
+    if not text:
+        return ""
+
+    try:
+        return render_markdown_html(text)
+    except Exception:
+        logger.warning("Failed to render fallback chunk HTML from markdown text")
+        return f"<p>{text}</p>"
+
+
 class BGEM3EmbeddingFunction(Embeddings):
     """Wrapper for BGEM3FlagModel or SentenceTransformer to work with Qdrant"""
 
@@ -65,15 +110,15 @@ class BGEM3EmbeddingFunction(Embeddings):
                 raise ImportError("BGEM3FlagModel is required for hybrid embeddings; ensure it is installed and available.")
 
             logger.info(f"Initializing BGEM3FlagModel from path: {model_path}")
-            cuda_available = torch.cuda.is_available()
-            if cuda_available:
-                logger.info("[VectorStore] GPU detected — loading BGE-M3 with FP16 on CUDA.")
-                self.model = BGEM3FlagModel(model_path, use_fp16=True)
+            # BGEM3FlagModel auto-selects device (CUDA → MPS → CPU); overrides use_fp16=False on CPU
+            self.model = BGEM3FlagModel(model_path, use_fp16=True)
+            logger.info(f"BGEM3 model loaded from {model_path} (device={self.model.device})")
+            # MPS Metal compiler pre-allocates buffers for max_length; cap at 512 to avoid OOM
+            # (our chunks are ~256-500 tokens, so 512 is safe). Also use a small batch_size.
+            if self.model.device.type == "mps":
+                self._encode_kwargs = {"batch_size": 4, "max_length": 512}
             else:
-                logger.info("[VectorStore] No GPU detected — loading BGE-M3 with FP32 on CPU.")
-                self.model = BGEM3FlagModel(model_path, use_fp16=False)
-
-            logger.info(f"BGEM3 model loaded successfully from path: {model_path} (cuda={cuda_available})")
+                self._encode_kwargs = {}
 
         except Exception as e:
             logger.error(f"Error initializing embedding model: {str(e)}")
@@ -96,7 +141,7 @@ class BGEM3EmbeddingFunction(Embeddings):
                 return []
 
             if self.use_bgem3:
-                output = self.model.encode(valid_texts, return_dense=True, return_sparse=False)
+                output = self.model.encode(valid_texts, return_dense=True, return_sparse=False, **self._encode_kwargs)
                 dense_vecs = output.get("dense_vecs", [])
                 result = [vec.tolist() if hasattr(vec, 'tolist') else vec for vec in dense_vecs]
             else:
@@ -121,8 +166,8 @@ class BGEM3EmbeddingFunction(Embeddings):
                 return [], []
 
             if self.use_bgem3:
-                output = self.model.encode(valid_texts, return_dense=True, return_sparse=True)
-                
+                output = self.model.encode(valid_texts, return_dense=True, return_sparse=True, **self._encode_kwargs)
+
                 dense_vecs = output.get("dense_vecs", [])
                 lexical_weights = output.get("lexical_weights", [])
 
@@ -205,13 +250,27 @@ class BGEM3EmbeddingFunction(Embeddings):
 class VectorStoreService:
     """Vector Store service using Qdrant"""
 
+    _instance = None
+    _lock = threading.Lock()
+
+    def __new__(cls, *args, **kwargs):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
+        return cls._instance
+
     def __init__(self):
         if not hasattr(self, '_initialized'):
             self._initialized = True
 
+            self.collection_names: List[str] = []
+
             try:
                 # Initialize embedding model with the env-configured BGE-M3 path.
                 local_model_path = settings.BGE_M3_MODEL_PATH
+                if not os.path.isabs(local_model_path):
+                    local_model_path = os.path.join(str(settings.PROJECT_ROOT), local_model_path)
                 logger.info(f"Loading BGE-M3 model from: {local_model_path}")
 
                 # Check if BGE-M3 model exists, if not raise error
@@ -233,8 +292,6 @@ class VectorStoreService:
                 except Exception as e:
                     logger.error(f"Qdrant connection failed: {str(e)}")
                     raise
-
-                self.collection_names: List[str] = []
 
                 # BM25 retriever removed - using pure semantic search with LLM query expansion
                 # from .bm25_retriever import BM25RetrieverService
@@ -418,14 +475,21 @@ class VectorStoreService:
 
     def _build_payload(self, chunk: LangChainDocument, chunk_id: str, chunk_index: int) -> Dict:
         content_field = chunk.metadata.get("content") or chunk.page_content
+        html_field = _ensure_chunk_html(chunk.metadata.get("html", ""), content_field)
+
         return {
             "page_content": chunk.page_content,
             "content": content_field,
+            "html": html_field,
             "language": chunk.metadata.get("language", "unknown"),
             "chunk_id": chunk_id,
             "source": chunk.metadata.get("source", ""),
             "file_name": chunk.metadata.get("file_name", "PDF Document"),
             "page_number": chunk.metadata.get("page_number", chunk.metadata.get("page", 1)),
+            "page_start": chunk.metadata.get("page_start", chunk.metadata.get("page_number", 1)),
+            "page_end": chunk.metadata.get("page_end", chunk.metadata.get("page_number", 1)),
+            "page_confidence": chunk.metadata.get("page_confidence", "medium"),
+            "page_method": chunk.metadata.get("page_method", ""),
             "is_active": chunk.metadata.get("is_active", True),
             "header": chunk.metadata.get("header", ""),
             "header_level": chunk.metadata.get("header_level", 1),
@@ -548,131 +612,7 @@ class VectorStoreService:
                 logger.error(f"Retry upsert failed: {retry_error}")
                 raise
 
-    def search_similar(self, query: str, k: int = 5, file_type: str = None, query_language: str = None):
-        """Search for similar documents using hybrid vectors stored in Qdrant"""
-        try:
-            if not query or not isinstance(query, str):
-                logger.error(f"Invalid query: {query}")
-                return [], []
-
-            logger.info(f"Searching for similar documents (hybrid): query='{query[:5]}', k={k}, file_type={file_type}, query_language={query_language}")
-
-            if file_type:
-                results = self.search_single_collection(str(file_type), query, k, query_language)
-            else:
-                results = self.search_all_collections(query, k, query_language)
-
-            logger.info(f"Found {len(results)} results")
-
-            return results, []
-
-        except Exception as e:
-            logger.error(f"Error in search_similar: {str(e)}")
-            logger.error(f"Traceback: {traceback.format_exc()}")
-            return [], []
-
-    def search_all_collections(self, query: str, k: int, query_language: str = None):
-        """Search across all collections - uses dense query but collection has hybrid vectors"""
-        if not self.collection_names:
-            logger.warning("No collections available for search")
-            return []
-
-        all_results = []
-        query_dense, _ = self.embedding.embed_query_hybrid(query)
-
-        for collection_name in self.collection_names:
-            try:
-                # Build filter for language if specified
-                query_filter = None
-                filter_values = build_language_filter_values(query_language)
-                if filter_values:
-                    query_filter = models.Filter(
-                        must=[
-                            models.FieldCondition(
-                                key="language",
-                                match=models.MatchAny(any=filter_values)
-                            )
-                        ]
-                    )
-
-                # Use dense search (Qdrant uses both dense+sparse index automatically)
-                search_result = self.client.search(
-                    collection_name=collection_name,
-                    query_vector=query_dense,
-                    limit=k,
-                    query_filter=query_filter
-                )
-
-                for hit in search_result:
-                    payload = hit.payload
-                    doc = LangChainDocument(
-                        page_content=payload.get("page_content", ""),
-                        metadata={
-                            "chunk_id": payload.get("chunk_id", hit.id),
-                            "score": hit.score,
-                            "language": payload.get("language"),
-                            "source": payload.get("source"),
-                            "file_name": payload.get("file_name"),
-                            "page_number": payload.get("page_number"),
-                            "file_type": collection_name,
-                            "header": payload.get("header", ""),
-                            "header_level": payload.get("header_level", 1),
-                            "chunk_index": payload.get("chunk_index", 0),
-                        }
-                    )
-                    all_results.append((doc, hit.score))
-
-            except Exception as e:
-                logger.error(f"Error searching collection {collection_name}: {str(e)}")
-                continue
-
-        # Sort by score and take top k
-        all_results.sort(key=lambda x: x[1], reverse=True)
-        return [doc for doc, score in all_results[:k]]
-
-    def search_single_collection(self, collection_name: str, query: str, k: int, query_language: str = None):
-        """Search a single collection - prefer hybrid prefetch+fusion queries. Returns list of LangChainDocument objects."""
-        try:
-            points = self.query_collection_hybrid(collection_name, query, k, query_language)
-            results = []
-            for hit in points:
-                payload = getattr(hit, 'payload', None)
-                if payload is None and isinstance(hit, dict):
-                    payload = hit.get('payload', {})
-                payload = payload or {}
-
-                score = getattr(hit, 'score', None)
-                if score is None and isinstance(hit, dict):
-                    score = hit.get('score', 0.0)
-                score = score or 0.0
-
-                chunk_id = getattr(hit, 'id', None) or (hit.get('id') if isinstance(hit, dict) else None) or payload.get('chunk_id')
-
-                doc = LangChainDocument(
-                    page_content=payload.get("page_content", ""),
-                    metadata={
-                        "chunk_id": payload.get("chunk_id", chunk_id),
-                        "score": score,
-                        "language": payload.get("language"),
-                        "source": payload.get("source"),
-                        "file_name": payload.get("file_name"),
-                        "page_number": payload.get("page_number"),
-                        "file_type": collection_name,
-                        "chunk_index": payload.get("chunk_index", 0),
-                        "header": payload.get("header", ""),
-                    }
-                )
-                results.append(doc)
-
-            logger.info(f"Found {len(results)} results in collection {collection_name} (hybrid)")
-            return results
-
-        except Exception as e:
-            logger.error(f"Error in search_single_collection: {str(e)}")
-            logger.error(f"Traceback: {traceback.format_exc()}")
-            return []
-
-    def query_collection_hybrid(self, collection_name: str, query: str, k: int, query_language: str = None, source_filter: str = None):
+    def query_collection_hybrid(self, collection_name: str, query: str, k: int, query_language: str = None, source_filter: str = None, precomputed_vectors: tuple = None):
         """Run a hybrid prefetch+fusion query against a single collection using BGEM3.
 
         Filters are pushed down to the Qdrant query level (not post-processed in Python)
@@ -683,6 +623,7 @@ class VectorStoreService:
                            payload field equals this value (the document UUID /
                            file_id).  This is the correct way to honour document
                            mentions so that all ``k`` slots come from that document.
+            precomputed_vectors: Optional (dense, sparse) tuple to avoid re-embedding.
 
         Returns a list of hit objects (client-specific shapes) which include .payload and .score.
         """
@@ -714,8 +655,11 @@ class VectorStoreService:
                 )
             qdrant_filter = models.Filter(must=must_conditions)
 
-            # Get dense + sparse query vectors
-            query_dense, query_sparse = self.embedding.embed_query_hybrid(query)
+            # Get dense + sparse query vectors (reuse precomputed if available)
+            if precomputed_vectors:
+                query_dense, query_sparse = precomputed_vectors
+            else:
+                query_dense, query_sparse = self.embedding.embed_query_hybrid(query)
 
             prefetchs = []
             # Dense prefetch with filter applied at candidate level
@@ -934,7 +878,7 @@ class VectorStoreService:
             # Set is_active=False in-place — safe, no vector copy, no data loss
             self.client.set_payload(
                 collection_name=source_collection,
-                payload={"is_active": False, "file_type": str(file_type)},
+                payload={"is_active": False},
                 points=point_ids,
             )
 
@@ -1065,394 +1009,3 @@ class VectorStoreService:
         except Exception as e:
             logger.error(f"Error activating document: {str(e)}")
             return False
-
-    def hybrid_search(self, query: str, k: int = 10, file_type: str = None,
-                      query_language: str = None, alpha: float = 0.5, expand_context: bool = False) -> List[Tuple[LangChainDocument, float]]:
-        """
-        Enhanced hybrid search with query expansion, multi-stage retrieval, and re-ranking.
-        """
-        try:
-            logger.info(f"Enhanced hybrid search: query='{query[:50]}...', k={k}, alpha={alpha}")
-
-            # Stage 1: Query Expansion and Multi-Query Generation
-            expanded_queries = self._expand_query(query, query_language)
-            logger.info(f"Query expansion generated {len(expanded_queries)} variants")
-
-            # Dynamic Alpha Adjustment based on query characteristics
-            alpha = self._calculate_optimal_alpha(query, expanded_queries)
-
-            candidate_k = min(k * 3, 30)  # Increased for better coverage
-
-            # Stage 2: Multi-Stage Retrieval
-            all_dense_results = []
-            all_sparse_results = []
-
-            # Search with original and expanded queries
-            for query_variant in [query] + expanded_queries[:2]:  # Limit to 3 queries max
-                # Dense retrieval for each query variant
-                dense_results, _ = self.search_similar(query_variant, candidate_k, file_type, query_language)
-                all_dense_results.extend(dense_results)
-
-                # BM25 retrieval for each query variant
-                collection_name = str(file_type) if file_type else "all"
-                if collection_name not in self.bm25_retriever.indices:
-                    if file_type:
-                        docs = self._get_all_docs_from_collection(file_type)
-                        self.bm25_retriever.build_index(collection_name, docs)
-                        logger.info(f"Built BM25 index for collection '{collection_name}'")
-
-                bm25_results = self.bm25_retriever.search(query_variant, candidate_k, collection_name)
-                all_sparse_results.extend(bm25_results)
-
-            # Remove duplicates while preserving scores
-            dense_results = self._deduplicate_results(all_dense_results)
-            sparse_results = self._deduplicate_sparse_results(all_sparse_results)
-
-            logger.info(f"Dense retrieval returned {len(dense_results)} unique results")
-            logger.info(f"BM25 retrieval returned {len(sparse_results)} unique results")
-
-            # Stage 3: Advanced RRF Merging with Re-ranking
-            merged_results = self._advanced_rrf_merge(
-                dense_results=dense_results,
-                sparse_results=sparse_results,
-                k=k,
-                alpha=alpha,
-                original_query=query
-            )
-
-            # Stage 4: Optional Context Expansion
-            if expand_context and len(merged_results) < k:
-                expanded_results = self._expand_context(merged_results, query, k, file_type)
-                merged_results.extend(expanded_results)
-                merged_results = merged_results[:k]  # Trim to requested k
-
-            logger.info(f"Enhanced hybrid search completed with {len(merged_results)} results")
-            return merged_results
-
-        except Exception as e:
-            logger.error(f"Error in enhanced hybrid_search: {str(e)}")
-            # Fallback to basic dense search
-            dense_results, _ = self.search_similar(query, k, file_type, query_language)
-            return [(doc, doc.metadata.get('score', 0.0)) for doc in dense_results]
-
-    def _expand_query(self, query: str, language: str = None) -> List[str]:
-        """
-        Generate query expansions for better retrieval coverage.
-        """
-        try:
-            expansions = []
-
-            # Basic keyword expansion
-            words = query.split()
-            if len(words) > 2:
-                # Add bigrams
-                for i in range(len(words) - 1):
-                    expansions.append(f"{words[i]} {words[i+1]}")
-
-            # Language-specific expansions
-            if language == 'km':
-                # Khmer-specific expansions could be added here
-                pass
-            elif language == 'en':
-                # English synonyms and related terms
-                synonym_map = {
-                    'policy': ['guideline', 'procedure', 'rule', 'regulation'],
-                    'benefit': ['advantage', 'perk', 'compensation'],
-                    'salary': ['pay', 'wage', 'compensation'],
-                    'leave': ['vacation', 'holiday', 'time off'],
-                }
-
-                for word in words:
-                    word_lower = word.lower()
-                    if word_lower in synonym_map:
-                        for synonym in synonym_map[word_lower][:2]:  # Limit synonyms
-                            expanded = query.replace(word, synonym)
-                            if expanded != query:
-                                expansions.append(expanded)
-
-            # Remove duplicates and limit
-            expansions = list(set(expansions))[:3]  # Max 3 expansions
-
-            return expansions
-
-        except Exception as e:
-            logger.warning(f"Query expansion failed: {e}")
-            return []
-
-    def _calculate_optimal_alpha(self, original_query: str, expanded_queries: List[str]) -> float:
-        """
-        Dynamically calculate optimal alpha based on query characteristics.
-        """
-        try:
-            words = original_query.split()
-            has_digits = any(char.isdigit() for char in original_query)
-            has_expansions = len(expanded_queries) > 0
-
-            # Base alpha calculation
-            if len(words) < 3 or has_digits:
-                alpha = 0.2  # Favor BM25 for short/numeric queries
-            elif len(words) > 8:
-                alpha = 0.8  # Favor dense for long conceptual queries
-            else:
-                alpha = 0.5  # Balanced for medium queries
-
-            # Adjust based on expansions
-            if has_expansions:
-                alpha = min(alpha + 0.1, 0.8)  # Slightly favor dense when expansions available
-
-            logger.info(f"Calculated optimal alpha: {alpha} (words: {len(words)}, digits: {has_digits}, expansions: {len(expanded_queries)})")
-            return alpha
-
-        except Exception as e:
-            logger.warning(f"Alpha calculation failed: {e}")
-            return 0.5
-
-    def _deduplicate_results(self, results: List[LangChainDocument]) -> List[LangChainDocument]:
-        """Remove duplicate documents based on content similarity."""
-        try:
-            seen_chunks = set()
-            deduplicated = []
-
-            for doc in results:
-                # Use chunk_id or content hash for deduplication
-                chunk_id = doc.metadata.get('chunk_id', hash(doc.page_content) % 10000)
-                if chunk_id not in seen_chunks:
-                    seen_chunks.add(chunk_id)
-                    deduplicated.append(doc)
-
-            return deduplicated
-
-        except Exception as e:
-            logger.warning(f"Deduplication failed: {e}")
-            return results
-
-    def _deduplicate_sparse_results(self, results: List[Tuple[LangChainDocument, float]]) -> List[Tuple[LangChainDocument, float]]:
-        """Remove duplicate sparse results while preserving scores."""
-        try:
-            seen_chunks = set()
-            deduplicated = []
-
-            for doc, score in results:
-                chunk_id = doc.metadata.get('chunk_id', hash(doc.page_content) % 10000)
-                if chunk_id not in seen_chunks:
-                    seen_chunks.add(chunk_id)
-                    deduplicated.append((doc, score))
-
-            return deduplicated
-
-        except Exception as e:
-            logger.warning(f"Sparse deduplication failed: {e}")
-            return results
-
-    def _advanced_rrf_merge(self, dense_results: List[LangChainDocument],
-                           sparse_results: List[Tuple[LangChainDocument, float]],
-                           k: int, alpha: float, original_query: str) -> List[Tuple[LangChainDocument, float]]:
-        """
-        Advanced RRF merging with re-ranking based on relevance to original query.
-        """
-        try:
-            K = 60
-            doc_scores: Dict[str, Tuple[LangChainDocument, float, Dict]] = {}
-
-            # Process dense results with enhanced scoring
-            for rank, doc in enumerate(dense_results, start=1):
-                chunk_id = doc.metadata.get('chunk_id', str(rank))
-                base_rrf_score = alpha / (K + rank)
-
-                # Calculate query relevance bonus
-                relevance_bonus = self._calculate_query_relevance(doc.page_content, original_query)
-
-                total_score = base_rrf_score * (1 + relevance_bonus)
-                doc_scores[chunk_id] = (doc, total_score, {'source': 'dense', 'rank': rank, 'relevance_bonus': relevance_bonus})
-
-            # Process sparse results
-            for rank, (doc, bm25_score) in enumerate(sparse_results, start=1):
-                chunk_id = doc.metadata.get('chunk_id', f"bm25_{rank}")
-                sparse_rrf_score = (1 - alpha) / (K + rank) * bm25_score
-
-                # Calculate query relevance bonus
-                relevance_bonus = self._calculate_query_relevance(doc.page_content, original_query)
-
-                total_score = sparse_rrf_score * (1 + relevance_bonus)
-
-                if chunk_id in doc_scores:
-                    # Merge scores if document appears in both
-                    existing_doc, existing_score, existing_meta = doc_scores[chunk_id]
-                    combined_score = existing_score + total_score
-                    combined_meta = {
-                        'source': 'hybrid',
-                        'dense_rank': existing_meta.get('rank'),
-                        'sparse_rank': rank,
-                        'relevance_bonus': max(existing_meta.get('relevance_bonus', 0), relevance_bonus)
-                    }
-                    doc_scores[chunk_id] = (existing_doc, combined_score, combined_meta)
-                else:
-                    doc_scores[chunk_id] = (doc, total_score, {'source': 'sparse', 'rank': rank, 'relevance_bonus': relevance_bonus})
-
-            # Sort by combined score and return top k
-            sorted_results = sorted(doc_scores.values(), key=lambda x: x[1], reverse=True)
-
-            final_results = []
-            for doc, score, meta in sorted_results[:k]:
-                # Add metadata about ranking source
-                doc.metadata['ranking_info'] = meta
-                doc.metadata['final_score'] = score
-                final_results.append((doc, score))
-
-            logger.info(f"Advanced RRF merged {len(sorted_results)} candidates to {len(final_results)} results")
-            return final_results
-
-        except Exception as e:
-            logger.error(f"Advanced RRF merge failed: {e}")
-            # Fallback to basic RRF
-            return self.merge_with_rrf(dense_results, sparse_results, k, alpha)
-
-    def _calculate_query_relevance(self, content: str, query: str) -> float:
-        """
-        Calculate relevance bonus based on query term matches in content.
-        """
-        try:
-            query_words = set(query.lower().split())
-            content_words = set(content.lower().split())
-
-            # Calculate word overlap
-            overlap = len(query_words.intersection(content_words))
-            overlap_ratio = overlap / len(query_words) if query_words else 0
-
-            # Bonus for exact phrase matches
-            phrase_bonus = 1.0 if query.lower() in content.lower() else 0.0
-
-            # Calculate final relevance bonus (max 0.5)
-            relevance_bonus = min((overlap_ratio * 0.3) + (phrase_bonus * 0.2), 0.5)
-
-            return relevance_bonus
-
-        except Exception as e:
-            logger.warning(f"Query relevance calculation failed: {e}")
-            return 0.0
-
-    def _expand_context(self, existing_results: List[Tuple[LangChainDocument, float]],
-                       query: str, target_k: int, file_type: str = None) -> List[Tuple[LangChainDocument, float]]:
-        """
-        Expand context by finding related documents when we have fewer than requested results.
-        """
-        try:
-            if len(existing_results) >= target_k:
-                return []
-
-            # Extract keywords from existing results to find related content
-            keywords = self._extract_keywords_from_results(existing_results)
-
-            expanded_results = []
-            for keyword in keywords[:3]:  # Limit to 3 keywords
-                # Search for related content using keywords
-                related_results, _ = self.search_similar(keyword, target_k - len(existing_results), file_type)
-
-                # Filter out already retrieved documents
-                existing_ids = {doc.metadata.get('chunk_id') for doc, _ in existing_results}
-                new_results = [(doc, score * 0.7) for doc, score in related_results
-                             if doc.metadata.get('chunk_id') not in existing_ids]
-
-                expanded_results.extend(new_results[:2])  # Max 2 per keyword
-
-            logger.info(f"Context expansion added {len(expanded_results)} related documents")
-            return expanded_results
-
-        except Exception as e:
-            logger.warning(f"Context expansion failed: {e}")
-            return []
-
-    def _extract_keywords_from_results(self, results: List[Tuple[LangChainDocument, float]]) -> List[str]:
-        """Extract important keywords from existing results for context expansion."""
-        try:
-            keywords = set()
-
-            for doc, _ in results[:3]:  # Analyze top 3 results
-                content = doc.page_content.lower()
-                words = content.split()
-
-                # Extract noun-like words (simple heuristic)
-                for word in words:
-                    word = word.strip('.,!?()[]{}')
-                    if len(word) > 4 and not word.isdigit():  # Longer meaningful words
-                        keywords.add(word)
-
-            return list(keywords)[:5]  # Return top 5 keywords
-
-        except Exception as e:
-            logger.warning(f"Keyword extraction failed: {e}")
-            return []
-
-    def _get_all_docs_from_collection(self, collection_name: str) -> List[LangChainDocument]:
-        """Get all documents from a collection for BM25 indexing"""
-        try:
-            scroll_result = self.client.scroll(
-                collection_name=collection_name,
-                limit=10000
-            )
-
-            docs = []
-            for point in scroll_result[0]:
-                payload = point.payload
-                doc = LangChainDocument(
-                    page_content=payload.get("page_content", ""),
-                    metadata={
-                        "chunk_id": payload.get("chunk_id", point.id),
-                        "source": payload.get("source"),
-                        "file_name": payload.get("file_name"),
-                    }
-                )
-                docs.append(doc)
-            return docs
-        except Exception as e:
-            logger.error(f"Error getting docs from collection: {str(e)}")
-            return []
-
-    def merge_with_rrf(self, dense_results: List[LangChainDocument],
-                       sparse_results: List[Tuple[LangChainDocument, float]],
-                       k: int, alpha: float = 0.5) -> List[Tuple[LangChainDocument, float]]:
-        """
-        Merge dense and sparse results using Reciprocal Rank Fusion (RRF).
-        """
-        try:
-            K = 60
-            doc_scores: Dict[str, Tuple[LangChainDocument, float]] = {}
-
-            # Process dense results
-            for rank, doc in enumerate(dense_results, start=1):
-                chunk_id = doc.metadata.get('chunk_id', str(rank))
-                rrf_score = alpha / (K + rank)
-                doc_scores[chunk_id] = (doc, rrf_score)
-
-            # Process sparse results
-            for rank, (doc, _) in enumerate(sparse_results, start=1):
-                chunk_id = doc.metadata.get('chunk_id', f"bm25_{rank}")
-                rrf_score = (1 - alpha) / (K + rank)
-
-                if chunk_id in doc_scores:
-                    existing_doc, existing_score = doc_scores[chunk_id]
-                    doc_scores[chunk_id] = (existing_doc, existing_score + rrf_score)
-                else:
-                    doc_scores[chunk_id] = (doc, rrf_score)
-
-            # Sort and return top k
-            merged = sorted(doc_scores.values(), key=lambda x: x[1], reverse=True)
-            results = []
-            for doc, score in merged[:k]:
-                doc.metadata['rrf_score'] = score
-                results.append((doc, score))
-
-            return results
-
-        except Exception as e:
-            logger.error(f"Error in merge_with_rrf: {str(e)}")
-            return [(doc, doc.metadata.get('score', 0.0)) for doc in dense_results[:k]]
-
-    def filter_by_score(self, results: List[Tuple[LangChainDocument, float]],
-                        threshold: float = 0.5) -> List[LangChainDocument]:
-        """
-        Filter results by minimum score threshold.
-        """
-        filtered = [doc for doc, score in results if score >= threshold]
-        logger.info(f"Filtered {len(results)} results to {len(filtered)} (threshold={threshold})")
-        return filtered

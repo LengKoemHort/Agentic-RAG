@@ -21,15 +21,19 @@ from django.http import FileResponse, Http404, JsonResponse
 from django.views.decorators.http import require_http_methods
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
+from django.template.response import TemplateResponse
+from django.urls import reverse
 from urllib.parse import quote
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework import status
 from rest_framework.response import Response
+from rest_framework.exceptions import NotAuthenticated
 from django.middleware.csrf import get_token
 from django.db import models 
 from django.db.models import Prefetch
 from django.conf import settings
+import base64
 import os
 import uuid
 from datetime import datetime, date
@@ -41,7 +45,6 @@ from base.utils import success_response, error_response, handle_exception
 from base.utils.validators import (
     DocumentUploadRequest,
     DocumentDeleteRequest,
-    validate_file_upload
 )
 from base.utils.exceptions import (
     DocumentError,
@@ -54,12 +57,28 @@ from base.utils.exceptions import (
 from pydantic import ValidationError
 import logging
 from base.utils.api_pagination import StandardResultsSetPagination
-from .utils import generate_unique_filename, delete_file_from_rag
+from .utils import (
+    cleanup_document_artifacts,
+    clean_filename,
+    delete_file_from_rag,
+    ensure_preview_page_exists,
+    ensure_pdf_version_exists,
+    format_document_date,
+    generate_unique_filename,
+    get_document_preview_mode,
+    get_preview_page_count,
+    is_pdf_download_role_user,
+    is_view_only_role_user,
+    load_text_preview,
+    parse_document_date,
+    validate_document_date_range,
+)
 from rest_framework import generics
 from .serializers import (
     DocumentDetailSerializer,
     DocumentUpdateSerializer,
     DocumentListSerializer,
+    DocumentSuggestionSerializer,
     get_indexing_message,
     get_indexing_status_label,
 )
@@ -67,6 +86,26 @@ from .tasks import activate_document, cleanup_deleted_document_artifacts, deacti
 from base.application.document_indexing import enqueue_document_indexing, get_latest_indexing_job
 
 logger = logging.getLogger(__name__)
+
+DOCX_ONLY_UPLOAD_EXTENSIONS = {".docx"}
+DOCX_ONLY_MIME_TYPES = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/octet-stream",
+}
+
+
+def _is_docx_filename(filename: str) -> bool:
+    return os.path.splitext(filename)[1].lower() in DOCX_ONLY_UPLOAD_EXTENSIONS
+
+
+def _validate_docx_upload(file_name: str, content_type: str | None = None) -> tuple[bool, str]:
+    if not _is_docx_filename(file_name):
+        return False, "Only DOCX files are allowed right now."
+
+    if content_type and content_type not in DOCX_ONLY_MIME_TYPES:
+        return False, "Invalid DOCX file type."
+
+    return True, ""
 
 
 INDEXING_JOBS_PREFETCH = Prefetch(
@@ -110,6 +149,175 @@ def _get_document_family_queryset(root_document: Document, include_inactive: boo
         queryset = queryset.filter(is_active=True)
     return queryset
 
+
+def _get_document_for_user(request, pk):
+    """Get a document by pk, allowing staff (admin) access to inactive documents."""
+    try:
+        return Document.objects.get(id=pk, is_active=True)
+    except Document.DoesNotExist:
+        doc = get_object_or_404(Document, id=pk)
+        if doc.is_active:
+            raise  # should not happen, but safety net
+        if request.user.is_staff:
+            return doc
+        raise Http404("Document is no longer available")
+
+
+def _resolve_document_access(request, pk, *, allow_token: bool = True):
+    """Resolve document access for an authenticated user or a signed token."""
+    token = request.GET.get("token") if allow_token else None
+    can_view = False
+    can_download = False
+    force_secure_preview = False
+    force_pdf_download = False
+
+    if token:
+        from django.core import signing
+        from django.utils import timezone
+
+        try:
+            token_data = signing.loads(token)
+            if token_data["document_id"] != str(pk):
+                raise Http404("Invalid token")
+            if timezone.now().timestamp() > token_data["expires_at"]:
+                raise Http404("Token expired")
+        except (signing.BadSignature, KeyError):
+            logger.error("Invalid token for document %s", pk)
+            raise Http404("Invalid token")
+
+        can_view = True
+        can_download = token_data.get("can_download", False)
+        force_secure_preview = token_data.get("force_secure_preview", False)
+        force_pdf_download = token_data.get("force_pdf_download", False)
+    else:
+        if not request.user.is_authenticated:
+            raise NotAuthenticated("Authentication required")
+
+        can_view = request.user.has_perm("document.can_view_document")
+        can_download = request.user.has_perm("document.can_download_document")
+        force_secure_preview = is_view_only_role_user(request.user) and not can_download
+        force_pdf_download = is_pdf_download_role_user(request.user) and can_download
+
+        if not can_view and not can_download:
+            logger.warning("Access denied for user %s on document %s", request.user, pk)
+            raise Http404("You don't have permission to access this document")
+
+    document = get_object_or_404(Document, id=pk)
+
+    # Inactive documents: only staff (Admin / SuperAdmin) may access
+    if not document.is_active:
+        if token:
+            if not token_data.get("is_staff", False):
+                raise Http404("Document is no longer available")
+        elif not request.user.is_staff:
+            logger.warning(
+                "Non-admin user %s attempted to access inactive document %s",
+                request.user, pk,
+            )
+            raise Http404("Document is no longer available")
+
+    if not document.file_path:
+        logger.error("File path not set for document %s", pk)
+        raise Http404("File path not found")
+
+    return {
+        "document": document,
+        "can_view": can_view,
+        "can_download": can_download,
+        "force_secure_preview": force_secure_preview,
+        "force_pdf_download": force_pdf_download,
+        "token": token,
+    }
+
+
+def _append_token_query(url: str, token: str | None) -> str:
+    """Append a signed token query parameter when present."""
+    if not token:
+        return url
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}token={quote(token, safe='')}"
+
+
+def _render_secure_preview(request, document: Document, *, token: str | None = None):
+    """Render a view-only preview page without exposing the original file bytes."""
+    preview_mode = get_document_preview_mode(document)
+    context = {
+        "document": document,
+        "preview_mode": preview_mode,
+        "page_urls": [],
+        "page_count": 0,
+        "preview_text": "",
+        "watermark_text": "",
+    }
+
+    viewer_name = ""
+    if request.user.is_authenticated:
+        viewer_name = request.user.get_full_name().strip() or request.user.username
+    elif token:
+        viewer_name = ""
+
+    if viewer_name:
+        context["watermark_text"] = f"VIEW ONLY | {viewer_name}"
+
+    try:
+        if preview_mode == "text":
+            context["preview_text"] = load_text_preview(document)
+        else:
+            page_count = get_preview_page_count(document)
+            context["page_count"] = page_count
+            context["page_urls"] = [
+                {
+                    "number": page_number,
+                    "url": _append_token_query(
+                        reverse(
+                            "document:view_document_preview_page",
+                            args=[document.id, page_number],
+                        ),
+                        token,
+                    ),
+                }
+                for page_number in range(1, page_count + 1)
+            ]
+    except (FileNotFoundError, IndexError, OSError, ValueError) as exc:
+        logger.error("Failed to build secure preview for document %s: %s", document.id, exc)
+        return error_response(
+            "Failed to generate secure preview",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+
+    response = TemplateResponse(request, "document_preview.html", context)
+    response["Cache-Control"] = "no-store"
+    response["Pragma"] = "no-cache"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+def _get_pdf_filename(document: Document) -> str:
+    """Return the filename used when serving a PDF representation."""
+    original_filename = document.original_filename or document.stored_filename or str(document.id)
+    base_name = os.path.splitext(original_filename)[0] or str(document.id)
+    return f"{base_name}.pdf"
+
+
+def _build_pdf_file_response(request, document: Document, pdf_path: str, *, as_attachment: bool = False):
+    """Build a PDF file response without closing the file before streaming starts."""
+    try:
+        file_obj = open(pdf_path, "rb")
+    except (OSError, IOError) as exc:
+        logger.error("Error opening PDF file %s: %s", pdf_path, exc)
+        raise Http404("File cannot be opened")
+
+    response = FileResponse(file_obj, content_type="application/pdf")
+    pdf_filename = quote(_get_pdf_filename(document), safe="")
+    disposition_type = "attachment" if as_attachment else "inline"
+    response["Content-Disposition"] = (
+        f'{disposition_type}; filename="{pdf_filename}"; filename*=UTF-8\'\'{pdf_filename}'
+    )
+    response["Access-Control-Allow-Origin"] = request.headers.get("Origin", "*")
+    response["Access-Control-Allow-Credentials"] = "true"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
 @api_view(['GET'])
 @permission_classes([])  # Allow unauthenticated access
 def get_csrf_token(request):
@@ -117,112 +325,92 @@ def get_csrf_token(request):
     token = get_token(request)
     return Response({'csrfToken': token})
 
-from rest_framework.permissions import IsAuthenticated
+def _upload_single_document(request, file_name, file_data_b64, title, department_id, type_id, effective_date, expiry_date, memos):
+    """Core single-file upload logic shared by upload_document and upload_documents_batch.
 
-# ... other imports ...
+    Returns a result dict: {"success": True, "id", "title", "original_filename",
+    "file_size", "status", "indexing_job_id", "file_name"} on success, or
+    {"success": False, "file_name", "error", "status_code"[, "details"]} on failure.
+    Never raises for expected validation/IO failures — callers can loop this per file
+    without one bad file aborting the rest of a batch.
+    """
+    file_name = file_name or 'document'
 
-@csrf_exempt
-@api_view(['POST'])
-@permission_classes([IsAuthenticated])
-def upload_document(request):
-    """Document upload: accepts JSON with base64-encoded file data instead of multipart."""
-    # Permission check
-    if not request.user.has_perm('document.can_upload_document'):
-        return error_response("Forbidden", status_code=403)
-    
+    if not file_data_b64:
+        return {"success": False, "file_name": file_name, "error": "No file provided", "status_code": status.HTTP_400_BAD_REQUEST}
+
     try:
-        logger.info(f"[DEBUG] upload_document: received request with content-type: {request.content_type}")
-        logger.info(f"[DEBUG] upload_document: request.body length: {len(request.body) if hasattr(request, 'body') else 'N/A'}")
-        # Parse JSON body (avoids multipart parsing issues)
-        data = request.data
-        
-        # Extract file data from base64
-        file_data_b64 = data.get('file_data')
-        if not file_data_b64:
-            return error_response("No file provided", status_code=status.HTTP_400_BAD_REQUEST)
-        
-        # Decode base64 to bytes
-        import base64
-        try:
-            file_bytes = base64.b64decode(file_data_b64)
-        except Exception as e:
-            logger.error(f"Invalid base64 encoding: {e}")
-            return error_response("Invalid file data encoding", status_code=status.HTTP_400_BAD_REQUEST)
-        
-        file_name = data.get('file_name', 'document')
-        logger.info(f"File upload from {request.user}: {file_name} ({len(file_bytes)} bytes)")
-        
-        # Extract form fields
-        form_data = {
-            'title': data.get('title'),
-            'department_id': data.get('department_id'),
-            'type_id': data.get('type_id'),
-            'effective_date': data.get('effective_date'),
-            'memos': data.get('memos', ''),
-        }
-        
+        file_bytes = base64.b64decode(file_data_b64)
     except Exception as e:
-        logger.error(f"Error parsing request: {type(e).__name__}: {str(e)}")
-        return error_response("Error parsing request", status_code=status.HTTP_400_BAD_REQUEST)
-    
-    # Validate request data with Pydantic
+        logger.error(f"Invalid base64 encoding: {e}")
+        return {"success": False, "file_name": file_name, "error": "Invalid file data encoding", "status_code": status.HTTP_400_BAD_REQUEST}
+
+    is_valid_file, file_error = _validate_docx_upload(file_name)
+    if not is_valid_file:
+        return {"success": False, "file_name": file_name, "error": file_error, "status_code": status.HTTP_400_BAD_REQUEST}
+    logger.info(f"File upload from {request.user}: {file_name} ({len(file_bytes)} bytes)")
+
+    form_data = {
+        'title': title,
+        'department_id': department_id,
+        'type_id': type_id,
+        'effective_date': effective_date,
+        'expiry_date': expiry_date,
+        'memos': memos or '',
+    }
+
     try:
         validated_data = DocumentUploadRequest(**form_data)
         logger.debug(f"Validation successful. type_id={validated_data.type_id}, department_id={validated_data.department_id}")
     except ValidationError as e:
-        error_messages = []
-        for error in e.errors():
-            error_messages.append({
-                "field": error.get("loc", [None])[0],
-                "message": error.get("msg", "Validation error")
-            })
+        error_messages = [
+            {"field": error.get("loc", [None])[0], "message": error.get("msg", "Validation error")}
+            for error in e.errors()
+        ]
         logger.warning(f"Validation error: {error_messages}")
-        return error_response(
-            "Invalid request data",
-            data={"errors": error_messages},
-            status_code=status.HTTP_400_BAD_REQUEST
-        )
-    
+        return {
+            "success": False, "file_name": file_name, "error": "Invalid request data",
+            "details": error_messages, "status_code": status.HTTP_400_BAD_REQUEST,
+        }
+
     # Validate file size
     max_file_size = 100 * 1024 * 1024  # 100MB
     if len(file_bytes) > max_file_size:
-        return error_response(
-            f"File too large. Maximum {max_file_size // (1024*1024)}MB allowed",
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE
-        )
-    
+        return {
+            "success": False, "file_name": file_name,
+            "error": f"File too large. Maximum {max_file_size // (1024*1024)}MB allowed",
+            "status_code": status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+        }
+
     # Parse and validate dates
-    effective_date = validated_data.effective_date
-    if effective_date:
-        try:
-            if isinstance(effective_date, str):
-                effective_date = datetime.strptime(effective_date, '%Y-%m-%d').date()
-        except (ValueError, TypeError):
-            return error_response("Invalid effective_date format. Use YYYY-MM-DD", status_code=status.HTTP_400_BAD_REQUEST)
-    
-    # Validate required fields
+    try:
+        parsed_effective_date = parse_document_date(validated_data.effective_date, field_name="effective_date")
+        parsed_expiry_date = parse_document_date(validated_data.expiry_date, field_name="expiry_date")
+        validate_document_date_range(parsed_effective_date, parsed_expiry_date)
+    except ValueError as exc:
+        return {"success": False, "file_name": file_name, "error": str(exc), "status_code": status.HTTP_400_BAD_REQUEST}
+
     if not validated_data.department_id or not validated_data.type_id:
-        return error_response(
-            "Department and document type required",
-            status_code=status.HTTP_400_BAD_REQUEST
-        )
-    
-    # Get and validate department and document type
+        return {
+            "success": False, "file_name": file_name, "error": "Department and document type required",
+            "status_code": status.HTTP_400_BAD_REQUEST,
+        }
+
     try:
         department = Department.objects.get(id=validated_data.department_id)
         doc_type = DocumentType.objects.get(id=validated_data.type_id)
     except (Department.DoesNotExist, DocumentType.DoesNotExist):
-        return error_response(
-            "Invalid department or document type",
-            status_code=status.HTTP_404_NOT_FOUND
-        )
-    
+        return {
+            "success": False, "file_name": file_name, "error": "Invalid department or document type",
+            "status_code": status.HTTP_404_NOT_FOUND,
+        }
+
     # Save file to disk
     file_ext = os.path.splitext(file_name)[1]
-    unique_name = f"{uuid.uuid4()}_{file_name}"
+    unique_name = f"{uuid.uuid4()}_{clean_filename(file_name)}"
     file_path = f"documents/{unique_name}"
     full_path = os.path.join(settings.MEDIA_ROOT, file_path)
-    
+
     try:
         os.makedirs(os.path.dirname(full_path), exist_ok=True)
         with open(full_path, 'wb') as f:
@@ -230,8 +418,11 @@ def upload_document(request):
         logger.info(f"File saved to {full_path}")
     except Exception as e:
         logger.error(f"Failed to save file: {e}")
-        return error_response("Failed to save file", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    
+        return {
+            "success": False, "file_name": file_name, "error": "Failed to save file",
+            "status_code": status.HTTP_500_INTERNAL_SERVER_ERROR,
+        }
+
     # Create document record
     try:
         first_name = request.user.first_name
@@ -246,40 +437,144 @@ def upload_document(request):
             file_format=file_ext[1:] if file_ext else '',
             department=department,
             type=doc_type,
-            effective_date=effective_date or datetime.now().date(),
-            expiry_date=validated_data.expiry_date,
+            effective_date=parsed_effective_date or datetime.now().date(),
+            expiry_date=parsed_expiry_date,
             publisher_id=request.user.id,
             publisher_name=f"{first_name} {last_name}".strip() or request.user.username,
         )
         logger.info(f"Document created: {document.id}")
     except Exception as e:
         logger.error(f"Failed to create document record: {e}")
-        # Clean up the file
         try:
             os.remove(full_path)
-        except:
+        except Exception:
             pass
-        return error_response("Failed to create document record", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
-    
+        return {
+            "success": False, "file_name": file_name, "error": "Failed to create document record",
+            "status_code": status.HTTP_500_INTERNAL_SERVER_ERROR,
+        }
+
     # Queue for vector DB processing
+    indexing_job_id = None
     try:
         indexing = enqueue_document_indexing(document)
-        logger.info(f"Queued vector processing for {document.id} with job {indexing.job.id}")
+        indexing_job_id = str(indexing.job.id)
+        logger.info(f"Queued vector processing for {document.id} with job {indexing_job_id}")
     except Exception as e:
         logger.error(f"Failed to queue vector processing: {e}")
         # Don't fail the upload if vector processing fails
-    
+
+    return {
+        "success": True,
+        "file_name": file_name,
+        "id": str(document.id),
+        "title": document.title,
+        "original_filename": document.original_filename,
+        "file_size": document.file_size,
+        "status": "Processing",
+        "indexing_job_id": indexing_job_id,
+    }
+
+
+@csrf_exempt
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def upload_document(request):
+    """Document upload: accepts JSON with base64-encoded file data instead of multipart."""
+    if not request.user.has_perm('document.can_upload_document'):
+        return error_response("Forbidden", status_code=403)
+
+    try:
+        data = request.data
+        result = _upload_single_document(
+            request,
+            file_name=data.get('file_name', 'document'),
+            file_data_b64=data.get('file_data'),
+            title=data.get('title'),
+            department_id=data.get('department_id'),
+            type_id=data.get('type_id'),
+            effective_date=data.get('effective_date'),
+            expiry_date=data.get('expiry_date'),
+            memos=data.get('memos', ''),
+        )
+    except Exception as e:
+        logger.error(f"Error parsing request: {type(e).__name__}: {str(e)}")
+        return error_response("Error parsing request", status_code=status.HTTP_400_BAD_REQUEST)
+
+    if not result["success"]:
+        return error_response(
+            result["error"],
+            data={"errors": result["details"]} if "details" in result else None,
+            status_code=result["status_code"],
+        )
+
     return success_response(
-        "Document uploaded successfully and is processing.", 
+        "Document uploaded successfully and is processing.",
         {
-            "id": str(document.id),
-            "title": document.title,
-            "original_filename": document.original_filename,
-            "file_size": document.file_size,
-            "status": "Processing",
-            "indexing_job_id": str(indexing.job.id) if 'indexing' in locals() else None,
+            "id": result["id"],
+            "title": result["title"],
+            "original_filename": result["original_filename"],
+            "file_size": result["file_size"],
+            "status": result["status"],
+            "indexing_job_id": result["indexing_job_id"],
         },
         status.HTTP_201_CREATED
+    )
+
+
+MAX_BATCH_UPLOAD_FILES = 20
+
+
+@csrf_exempt
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def upload_documents_batch(request):
+    """Upload multiple documents in one request.
+
+    Each file becomes its own Document row (version 1.0) and its own independent
+    indexing job, via the same logic as the single-file upload endpoint — a bad
+    file in the batch is reported per-item and does not abort the rest.
+    """
+    if not request.user.has_perm('document.can_upload_document'):
+        return error_response("Forbidden", status_code=403)
+
+    files = request.data.get('files')
+    if not isinstance(files, list) or len(files) == 0:
+        return error_response("No files provided", status_code=status.HTTP_400_BAD_REQUEST)
+    if len(files) > MAX_BATCH_UPLOAD_FILES:
+        return error_response(
+            f"Too many files in one batch. Maximum {MAX_BATCH_UPLOAD_FILES} allowed",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    results = []
+    for item in files:
+        if not isinstance(item, dict):
+            results.append({"success": False, "file_name": None, "error": "Invalid file entry"})
+            continue
+        try:
+            result = _upload_single_document(
+                request,
+                file_name=item.get('file_name', 'document'),
+                file_data_b64=item.get('file_data'),
+                title=item.get('title'),
+                department_id=item.get('department_id'),
+                type_id=item.get('type_id'),
+                effective_date=item.get('effective_date'),
+                expiry_date=item.get('expiry_date'),
+                memos=item.get('memos', ''),
+            )
+        except Exception as e:
+            logger.error(f"Unexpected error uploading {item.get('file_name')}: {type(e).__name__}: {e}")
+            result = {"success": False, "file_name": item.get('file_name'), "error": "Unexpected server error"}
+        results.append(result)
+
+    ok_count = sum(1 for r in results if r.get("success"))
+    total = len(results)
+    return success_response(
+        f"{ok_count} of {total} file(s) uploaded successfully.",
+        {"results": results},
+        status.HTTP_201_CREATED if ok_count > 0 else status.HTTP_400_BAD_REQUEST,
     )
 
 
@@ -328,8 +623,7 @@ def list_documents(request):
     sort = request.query_params.get('sort', '-created_at')
     is_active = request.query_params.get('is_active', 'true').lower() == 'true'
     documents = Document.objects.filter(
-        is_active=is_active,
-        is_latest_version=True
+        is_active=is_active
     ).select_related('department', 'type', 'parent_document').prefetch_related(INDEXING_JOBS_PREFETCH)
     year = request.query_params.get('year')
     if year:
@@ -359,117 +653,110 @@ def list_documents(request):
     serializer = DocumentListSerializer(result_page, many=True)
     paginated = paginator.get_paginated_response(serializer.data)
     return success_response(message="Documents retrieved successfully", data=paginated.data)
+
+
+@api_view(['GET'])
+@handle_exception
+def list_document_suggestions(request):
+    if not request.user.has_perm('document.can_view_document'):
+        return error_response("Forbidden", status_code=403)
+
+    documents = (
+        Document.objects.filter(is_active=True, is_latest_version=True)
+        .select_related('type')
+        .only('id', 'title', 'original_filename', 'type__name')
+        .order_by('title')
+    )
+
+    serializer = DocumentSuggestionSerializer(documents, many=True)
+    return success_response(
+        message="Document suggestions retrieved successfully",
+        data=serializer.data,
+    )
+
 @api_view(['GET'])
 @permission_classes([AllowAny])  # Allow token-based access without auth
 def download_document(request, pk):
     """Serve document file for viewing or downloading based on user permission."""
-    logger.info(f"Attempting to download document with pk: {pk}")
-    
-    # Check if token-based access (bypass auth)
-    token = request.GET.get('token')
-    if token:
-        from django.core import signing
-        from django.utils import timezone
-        try:
-            token_data = signing.loads(token)
-            if token_data['document_id'] != str(pk):
-                raise Http404("Invalid token")
-            if timezone.now().timestamp() > token_data['expires_at']:
-                raise Http404("Token expired")
-            # Token is valid, get permission from token
-            can_download = token_data.get('can_download', False)
-            logger.info(f"Valid token provided for document {pk}, can_download: {can_download}")
-        except (signing.BadSignature, KeyError):
-            logger.error(f"Invalid token for document {pk}")
-            raise Http404("Invalid token")
-    else:
-        # Regular auth check - require authentication
-        if not request.user.is_authenticated:
-            from rest_framework.exceptions import NotAuthenticated
-            raise NotAuthenticated("Authentication required")
-        can_download = request.user.has_perm('document.can_download_document')
-        logger.info(f"User has download permission: {can_download}")
-    
-    try:
-        document = Document.objects.get(id=pk)
-        logger.info(f"Found document: {document}, is_active: {document.is_active}")
-        if not document.is_active:
-            logger.warning(f"Document {pk} is not active.")
-            # Still proceed to check file existence for debugging
-    except Document.DoesNotExist:
-        logger.error(f"Document with pk {pk} not found.")
-        raise Http404("No Document matches the given query.")
-    if not document.file_path:
-        logger.error(f"File path not set for document {pk}")
-        raise Http404("File path not found")
-    
-    # Re-check is_active after finding the document for clearer logic
-    if not document.is_active:
-        # This part of the logic will now explicitly deny access to inactive documents
-        # instead of relying on the initial query.
-        # This helps in debugging cases where a document might exist but is inactive.
-        logger.error(f"Access denied: Document {pk} is not active.")
-        # Returning a 404, as the document is not accessible through this endpoint
-        # if it's not active.
-        raise Http404("Document is not active.")
-    
-    # Check if this is a view request (for in-browser preview)
+    logger.info("Attempting to access document %s", pk)
+
+    access = _resolve_document_access(request, pk, allow_token=True)
+    document = access["document"]
+    can_download = access["can_download"]
+    force_secure_preview = access["force_secure_preview"]
+    force_pdf_download = access["force_pdf_download"]
+    token = access["token"]
+
+    if force_secure_preview:
+        logger.info("Serving secure preview for view-only access to document %s", pk)
+        return _render_secure_preview(request, document, token=token)
+
     is_view_request = request.GET.get('view', 'false').lower() == 'true'
-    
-    # Determine if we should use inline or attachment disposition
-    # Users without download permission can ONLY view (inline), never download (attachment)
+    force_refresh_pdf = request.GET.get('refresh', 'false').lower() == 'true'
+    normalized_file_format = (document.file_format or '').strip().lower()
+    if not normalized_file_format and document.original_filename:
+        normalized_file_format = os.path.splitext(document.original_filename)[1].lstrip('.').lower()
+
     if not can_download:
-        # Force inline for users without download permission
         use_inline = True
         if not is_view_request:
-            logger.warning(f"User without download permission attempted to download document {pk}")
+            logger.warning("User without download permission attempted to download document %s", pk)
             raise Http404("You don't have permission to download this document")
     else:
-        # Users with download permission: inline for viewing PDFs, attachment for downloads
-        use_inline = is_view_request and document.file_format == 'pdf'
-    
-    # Office document formats that need PDF conversion for viewing
+        use_inline = is_view_request
+
     office_formats = ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'rtf', 'odt']
-    
-    # If viewing and it's an Office document, serve PDF version
-    if is_view_request and document.file_format in office_formats:
-        logger.info(f"View request for Office document, attempting PDF conversion")
-        from document.utils import convert_to_pdf, get_pdf_version_path
 
-        pdf_path = get_pdf_version_path(document)
+    if normalized_file_format in office_formats and (is_view_request or force_pdf_download):
+        logger.info(
+            "%s for Office document, preparing cached PDF version",
+            "PDF download request" if force_pdf_download and not is_view_request else "View request",
+        )
+        pdf_path = document.pdf_view_path
 
-        # Ensure PDF version exists using the better converter
+        # Ensure PDF version exists using the current converter
         try:
-            if not os.path.exists(pdf_path):
-                logger.info(f"Converting document {document.id} to PDF for viewing")
-                convert_to_pdf(document.full_file_path, pdf_path)
-
-            if pdf_path and os.path.exists(pdf_path):
+            if ensure_pdf_version_exists(document, force_refresh=force_refresh_pdf):
+                pdf_path = document.pdf_view_path
                 logger.info(f"Serving PDF version from: {pdf_path}")
                 try:
-                    file_obj = open(pdf_path, 'rb')
-                    response = FileResponse(file_obj, content_type='application/pdf')
-                    # Use inline for viewing
-                    pdf_filename = os.path.splitext(document.original_filename)[0] + '.pdf'
-                    encoded_filename = quote(pdf_filename, safe='')
-                    response['Content-Disposition'] = f'inline; filename="{encoded_filename}"; filename*=UTF-8\'\'{encoded_filename}'
+                    response = _build_pdf_file_response(
+                        request,
+                        document,
+                        pdf_path,
+                        as_attachment=force_pdf_download and not is_view_request,
+                    )
                     logger.info(f"Successfully serving PDF file")
-                    response["Access-Control-Allow-Origin"] = request.headers.get('Origin', '*')
-                    response["Access-Control-Allow-Credentials"] = "true"
                     return response
-                except (OSError, IOError) as e:
-                    logger.error(f"Error opening PDF file {pdf_path}: {e}")
+                except Http404:
                     # Fall through to serve original file
+                    pass
                 except Exception as e:
                     logger.error(f"Unexpected error serving PDF file {pdf_path}: {type(e).__name__}: {e}")
                     # Fall through to serve original file
             else:
-                logger.warning(f"Failed to create PDF version for viewing, serving original file")
-        except (OSError, IOError) as e:
+                logger.warning(f"Failed to create PDF version for viewing")
+                if not document.full_file_path or not os.path.exists(document.full_file_path):
+                    logger.error(
+                        "Original file missing for document %s: %s",
+                        document.id,
+                        document.full_file_path,
+                    )
+                    return error_response(
+                        message="Original document file not found on server. Please re-upload the document.",
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
+                return error_response(
+                    message="PDF conversion failed. Document converter is not available.",
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+        except Exception as e:
             logger.error(f"Error converting document to PDF: {str(e)}")
-            logger.warning(f"Failed to create PDF version for viewing, serving original file")
-    
-    # Serve original file
+            return error_response(
+                message=f"PDF conversion failed: {str(e)}",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
     file_path = os.path.join(settings.MEDIA_ROOT, document.file_path)
     if not os.path.exists(file_path):
         logger.error(f"File not found at path: {file_path}")
@@ -487,10 +774,9 @@ def download_document(request, pk):
         'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'txt': 'text/plain',
     }
-    content_type = content_type_map.get(document.file_format, 'application/octet-stream')
+    content_type = content_type_map.get(normalized_file_format, 'application/octet-stream')
     response = FileResponse(file_obj, content_type=content_type)
-    
-    # Use inline for viewing PDFs, attachment for downloads
+
     disposition_type = 'inline' if use_inline else 'attachment'
     filename = quote(document.original_filename, safe='')
     response['Content-Disposition'] = f'{disposition_type}; filename="{filename}"; filename*=UTF-8\'\'{filename}'
@@ -499,6 +785,60 @@ def download_document(request, pk):
     response["Access-Control-Allow-Credentials"] = "true"
     response["X-Content-Type-Options"] = "nosniff"
     response["Content-Security-Policy"] = "default-src 'none'; script-src 'none'; object-src 'none';"
+    return response
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def view_document_preview(request, pk):
+    """Render the secure preview viewer for a document."""
+    access = _resolve_document_access(request, pk, allow_token=True)
+    if not access["force_secure_preview"]:
+        raise Http404("Secure preview is only available for the User role")
+    return _render_secure_preview(request, access["document"], token=access["token"])
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def view_document_preview_page(request, pk, page_number):
+    """Serve a rendered preview image for a specific document page."""
+    access = _resolve_document_access(request, pk, allow_token=True)
+    if not access["force_secure_preview"]:
+        raise Http404("Secure preview is only available for the User role")
+    document = access["document"]
+
+    if get_document_preview_mode(document) == "text":
+        raise Http404("Text previews do not expose rendered pages")
+
+    try:
+        preview_image_path = ensure_preview_page_exists(document, page_number)
+    except (FileNotFoundError, IndexError, OSError, ValueError) as exc:
+        logger.error(
+            "Failed to render preview page %s for document %s: %s",
+            page_number,
+            document.id,
+            exc,
+        )
+        raise Http404("Preview page not found")
+
+    try:
+        file_obj = open(preview_image_path, "rb")
+    except (OSError, IOError) as exc:
+        logger.error("Error opening preview page %s for document %s: %s", page_number, document.id, exc)
+        raise Http404("Preview page not found")
+
+    response = FileResponse(file_obj, content_type="image/png")
+    preview_filename = quote(
+        f"{os.path.splitext(document.original_filename)[0]}_page_{page_number}.png",
+        safe="",
+    )
+    response["Content-Disposition"] = (
+        f'inline; filename="{preview_filename}"; filename*=UTF-8\'\'{preview_filename}'
+    )
+    response["Cache-Control"] = "private, max-age=300"
+    response["Access-Control-Allow-Origin"] = request.headers.get('Origin', '*')
+    response["Access-Control-Allow-Credentials"] = "true"
+    response["X-Content-Type-Options"] = "nosniff"
     return response
 
 @api_view(['GET'])
@@ -516,10 +856,14 @@ def get_download_token(request, pk):
         # Check if document exists but is inactive
         try:
             inactive_doc = Document.objects.get(id=pk, is_active=False)
-            logger.warning(f"Document {pk} exists but is inactive/deleted.")
-            return Response({
-                "error": "This document has been deleted or is no longer available"
-            }, status=status.HTTP_404_NOT_FOUND)
+            # Only staff (Admin / SuperAdmin) can access inactive documents
+            if request.user.is_staff:
+                document = inactive_doc
+            else:
+                logger.warning(f"Document {pk} exists but is inactive/deleted.")
+                return Response({
+                    "error": "This document has been deleted or is no longer available"
+                }, status=status.HTTP_404_NOT_FOUND)
         except Document.DoesNotExist:
             logger.error(f"Document with pk {pk} not found in database.")
             return Response({
@@ -529,6 +873,8 @@ def get_download_token(request, pk):
     # Check if user has view OR download permission
     can_view = request.user.has_perm('document.can_view_document')
     can_download = request.user.has_perm('document.can_download_document')
+    force_secure_preview = is_view_only_role_user(request.user) and not can_download
+    force_pdf_download = is_pdf_download_role_user(request.user) and can_download
     
     if not can_view and not can_download:
         logger.warning(f"User {request.user} lacks view/download permission for document {pk}")
@@ -540,16 +886,30 @@ def get_download_token(request, pk):
         'document_id': str(pk),
         'user_id': str(request.user.id),  # Convert UUID to string
         'expires_at': expires_at,
-        'can_download': can_download  # Store download permission in token
+        'can_download': can_download,  # Store download permission in token
+        'force_secure_preview': force_secure_preview,
+        'force_pdf_download': force_pdf_download,
+        'is_staff': request.user.is_staff,
     }
     token = signing.dumps(token_data)
     
-    download_url = f"/api/documents/{pk}/download/?token={token}"
+    download_url = f"/api/documents/{pk}/download/?token={token}" if can_download else None
+    view_url = (
+        f"/api/documents/{pk}/download/?token={token}&view=true"
+        if can_download
+        else (
+            f"/api/documents/{pk}/preview/?token={token}"
+            if force_secure_preview
+            else f"/api/documents/{pk}/download/?token={token}&view=true"
+        )
+    )
     
     return Response({
         "download_url": download_url,
+        "view_url": view_url,
         "token": token,
-        "expires_at": expires_at
+        "expires_at": expires_at,
+        "preview_only": force_secure_preview,
     }, status=status.HTTP_200_OK)
 
 @api_view(['POST'])
@@ -570,11 +930,36 @@ def upload_new_version(request, pk):
         if 'file' not in request.FILES:
             return error_response("No file provided", status_code=status.HTTP_400_BAD_REQUEST)
         uploaded_file = request.FILES['file']
+        is_valid_file, file_error = _validate_docx_upload(uploaded_file.name, uploaded_file.content_type)
+        if not is_valid_file:
+            return error_response(file_error, status_code=status.HTTP_400_BAD_REQUEST)
         new_title = request.data.get('title', '').strip()
         description = request.data.get('description', latest_version.description)
         department_id = request.data.get('department_id')
         type_id = request.data.get('type_id')
         title = new_title if new_title else latest_version.title
+
+        try:
+            effective_date = (
+                parse_document_date(
+                    request.data.get('effective_date'),
+                    field_name="effective_date",
+                )
+                if 'effective_date' in request.data
+                else latest_version.effective_date
+            )
+            expiry_date = (
+                parse_document_date(
+                    request.data.get('expiry_date'),
+                    field_name="expiry_date",
+                    allow_blank=True,
+                )
+                if 'expiry_date' in request.data
+                else latest_version.expiry_date
+            )
+            validate_document_date_range(effective_date, expiry_date)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=status.HTTP_400_BAD_REQUEST)
         department = latest_version.department
         if department_id:
             try:
@@ -588,7 +973,7 @@ def upload_new_version(request, pk):
             except DocumentType.DoesNotExist:
                 return error_response("Invalid document type", status_code=status.HTTP_400_BAD_REQUEST)
         file_ext = os.path.splitext(uploaded_file.name)[1]
-        unique_name = f"{uuid.uuid4().hex[:8]}_{uploaded_file.name}"
+        unique_name = f"{uuid.uuid4().hex[:8]}_{clean_filename(uploaded_file.name)}"
         file_path = f"documents/{unique_name}"
         full_path = os.path.join(settings.MEDIA_ROOT, file_path)
         try:
@@ -627,8 +1012,8 @@ def upload_new_version(request, pk):
             title=title,
             department=department,
             type=doc_type,
-            effective_date=latest_version.effective_date,
-            expiry_date=latest_version.expiry_date,
+            effective_date=effective_date,
+            expiry_date=expiry_date,
 
             version=highest_version + 1,
             parent_document=latest_version,  # Always link to the tip of the branch
@@ -650,6 +1035,16 @@ def upload_new_version(request, pk):
         except (OSError, IOError) as e:
             logger.error(f"Failed to queue vector processing for new version {new_version.id}: {str(e)}")
             raise DocumentError(f"Failed to process document: {str(e)}")
+
+        # Deactivate the previous latest version so it moves to inactive/trash
+        try:
+            latest_version.is_active = False
+            latest_version.save(update_fields=["is_active"])
+            old_doc_type = latest_version.type.name if latest_version.type else "unknown"
+            deactivate_document.delay(str(latest_version.id), old_doc_type)
+            logger.info(f"Previous version {latest_version.id} (v{latest_version.version}) deactivated")
+        except Exception as e:
+            logger.warning(f"Failed to deactivate previous version {latest_version.id}: {str(e)}")
 
         data = {
             'id': str(new_version.id),
@@ -740,8 +1135,8 @@ def get_document_versions(request, pk):
             'department': version.department.name if version.department else None,
             'document_type': version.type.name if version.type else None,
             'created_at': version.created_at.strftime('%Y-%m-%d %H:%M'),
-            'effective_date': version.effective_date.strftime('%d-%m-%Y') if version.effective_date and isinstance(version.effective_date, date) else None,
-            'expiry_date': version.expiry_date.strftime('%d-%m-%Y') if version.expiry_date and isinstance(version.expiry_date, date) else None,
+            'effective_date': format_document_date(version.effective_date),
+            'expiry_date': format_document_date(version.expiry_date),
             'is_latest': version.is_latest_version,
             'original_filename': version.original_filename,
             'description': version.description,
@@ -801,7 +1196,7 @@ def delete_document(request, pk):
             all_versions = _get_document_family_queryset(root_document, include_inactive=False)
         
         if hard_delete:
-            # Hard delete: Remove files and database records
+            # Build list of targets before DB delete (need file_path from models)
             cleanup_targets = []
             for version in all_versions:
                 doc_type_name = version.type.name if version.type else "unknown"
@@ -813,10 +1208,11 @@ def delete_document(request, pk):
                     }
                 )
 
-            # Delete all versions from database
+            # Delete DB records immediately (instant)
             deleted_count = all_versions.count()
             all_versions.delete()
 
+            # Queue async cleanup for files, RAG, and derived artifacts
             for target in cleanup_targets:
                 try:
                     cleanup_deleted_document_artifacts.delay(
@@ -880,27 +1276,7 @@ def delete_document(request, pk):
         Document.objects.filter(id__in=family_ids).update(total_versions=root_document.total_versions)
 
         if hard_delete:
-            doc_type_name = document.type.name if document.type else "unknown"
-            cleanup_target = {
-                "document_id": str(document.id),
-                "file_path": document.file_path or "",
-                "doc_type_name": doc_type_name,
-            }
-
-            Document.objects.filter(id=document.id).delete()
-
-            try:
-                cleanup_deleted_document_artifacts.delay(
-                    cleanup_target["document_id"],
-                    cleanup_target["file_path"],
-                    cleanup_target["doc_type_name"],
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to queue permanent cleanup for document ID %s: %s",
-                    cleanup_target["document_id"],
-                    str(e),
-                )
+            document.delete()  # model's delete() removes file from disk + RAG synchronously
             
             # If this was the latest version, update the next highest version
             if was_latest:
@@ -1031,6 +1407,9 @@ def update_document_version(request, pk):
     # --- Handle file upload if present ---
     if 'file' in request.FILES:
         uploaded_file = request.FILES['file']
+        is_valid_file, file_error = _validate_docx_upload(uploaded_file.name, uploaded_file.content_type)
+        if not is_valid_file:
+            return error_response(file_error, status_code=status.HTTP_400_BAD_REQUEST)
         from .utils import generate_unique_filename
         file_ext = os.path.splitext(uploaded_file.name)[1]
         unique_name = generate_unique_filename(uploaded_file)
@@ -1069,17 +1448,31 @@ def update_document_version(request, pk):
             if field == 'memos':
                 document.description = data[field]
             elif field == 'effective_date':
-                try:
-                    document.effective_date = datetime.strptime(data[field], '%Y-%m-%d').date()
-                except ValueError:
-                    raise APIValidationError("Invalid effective_date format. Use YYYY-MM-DD")
+                if data[field]:
+                    try:
+                        document.effective_date = parse_document_date(
+                            data[field],
+                            field_name="effective_date",
+                        )
+                    except ValueError as exc:
+                        raise APIValidationError(str(exc))
             elif field == 'expiry_date':
                 try:
-                    document.expiry_date = datetime.strptime(data[field], '%Y-%m-%d').date() if data[field] else None
-                except ValueError:
-                    raise APIValidationError("Invalid expiry_date format. Use YYYY-MM-DD")
+                    document.expiry_date = parse_document_date(
+                        data[field],
+                        field_name="expiry_date",
+                        allow_blank=True,
+                    )
+                except ValueError as exc:
+                    raise APIValidationError(str(exc))
             else:
                 setattr(document, field, data[field])
+
+    try:
+        validate_document_date_range(document.effective_date, document.expiry_date)
+    except ValueError as exc:
+        raise APIValidationError(str(exc))
+
     document.save()
 
     # If a file was uploaded, process it for vector DB
@@ -1113,32 +1506,37 @@ def get_unique_years(request):
 @handle_exception
 def view_document_pdf(request, pk):
     """Serve PDF version of document directly for viewing."""
-    document = get_object_or_404(Document, id=pk, is_active=True)
+    document = _get_document_for_user(request, pk)
 
-    if not request.user.has_perm('document.can_view_document'):
+    can_view = request.user.has_perm('document.can_view_document')
+    can_download = request.user.has_perm('document.can_download_document')
+    download_requested = request.GET.get("download", "false").lower() == "true" and can_download
+    if not can_view and not can_download:
         return error_response("Forbidden", status_code=403)
 
+    if is_view_only_role_user(request.user) and not can_download:
+        return _render_secure_preview(request, document)
+
     try:
-        # Ensure PDF version exists
-        pdf_path = document.pdf_view_path
-        if not pdf_path or not os.path.exists(pdf_path):
-            # Try to create PDF version
-            pdf_url = document.ensure_pdf_for_viewing()
-            if not pdf_url:
+        normalized_file_format = (document.file_format or "").strip().lower()
+        if not normalized_file_format and document.original_filename:
+            normalized_file_format = os.path.splitext(document.original_filename)[1].lstrip(".").lower()
+
+        if normalized_file_format == "pdf":
+            pdf_path = document.full_file_path
+        else:
+            if not ensure_pdf_version_exists(document):
                 return error_response("Failed to generate PDF for viewing", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
             pdf_path = document.pdf_view_path
 
-        # Serve the PDF file
         try:
-            with open(pdf_path, 'rb') as pdf_file:
-                file_obj = pdf_file
-                response = FileResponse(file_obj, content_type='application/pdf')
-                response['Content-Disposition'] = f'inline; filename="{document.original_filename}"'
-                response["Access-Control-Allow-Origin"] = request.headers.get('Origin', '*')
-                response["Access-Control-Allow-Credentials"] = "true"
-                return response
-        except (OSError, IOError) as e:
-            logger.error(f"Error opening PDF file {pdf_path}: {e}")
+            return _build_pdf_file_response(
+                request,
+                document,
+                pdf_path,
+                as_attachment=download_requested,
+            )
+        except Http404:
             return error_response("File cannot be opened", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
@@ -1150,29 +1548,24 @@ def view_document_pdf(request, pk):
 @handle_exception
 def get_document_pdf_url(request, pk):
     """Get or create PDF version for document viewing and return the URL."""
-    document = get_object_or_404(Document, id=pk, is_active=True)
+    document = _get_document_for_user(request, pk)
 
-    if not request.user.has_perm('document.can_view_document'):
+    can_view = request.user.has_perm('document.can_view_document')
+    can_download = request.user.has_perm('document.can_download_document')
+    if not can_view and not can_download:
         return error_response("Forbidden", status_code=403)
 
     try:
-        # Ensure PDF version exists
-        pdf_url = document.ensure_pdf_for_viewing()
-
-        if pdf_url:
-            return success_response(
-                "PDF viewing URL generated successfully",
-                {"pdf_view_url": pdf_url}
-            )
-        else:
-            return error_response(
-                "Failed to generate PDF for viewing",
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-
-    except (OSError, IOError) as e:
-        logger.error(f"Error generating PDF view URL for document {pk}: {str(e)}")
-        raise DocumentError(f"Error generating PDF: {str(e)}")
+        return success_response(
+            "Document viewing URL generated successfully",
+            {
+                "pdf_view_url": reverse("document:view_document_pdf", args=[document.id]),
+                "preview_only": is_view_only_role_user(request.user) and not can_download,
+            },
+        )
+    except Exception as e:
+        logger.error(f"Error generating document view URL for document {pk}: {str(e)}")
+        raise DocumentError(f"Error generating document view URL: {str(e)}")
 
 @api_view(['GET'])
 @handle_exception

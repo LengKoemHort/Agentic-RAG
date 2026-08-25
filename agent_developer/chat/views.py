@@ -1,5 +1,6 @@
 import json
 import logging
+import mimetypes
 import os
 import tempfile
 
@@ -8,9 +9,12 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view
+from rest_framework.response import Response
 
 from base.application.chat_queries import AnswerUserQueryHandler
-from base.utils import error_response, handle_exception, success_response
+from base.utils import (
+    error_response, handle_exception, require_admin_or_superadmin, require_superadmin, success_response,
+)
 from base.utils.validators import (
     ChatHistoryParams,
     ChatMessageRequest,
@@ -31,6 +35,35 @@ from .serializers import (
 )
 
 logger = logging.getLogger(__name__)
+
+VOICE_UPLOAD_EXTENSION_MAP = {
+    "audio/webm": ".webm",
+    "video/webm": ".webm",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/mpeg": ".mp3",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+}
+
+
+def ensure_voice_file_extension(uploaded_file):
+    filename = getattr(uploaded_file, "name", "") or "voice-input"
+    if os.path.splitext(filename)[1]:
+        return uploaded_file
+
+    content_type = getattr(uploaded_file, "content_type", "") or ""
+    guessed_extension = VOICE_UPLOAD_EXTENSION_MAP.get(content_type) or mimetypes.guess_extension(content_type)
+    if guessed_extension == ".weba":
+        guessed_extension = ".webm"
+    if not guessed_extension and content_type.startswith("audio/"):
+        guessed_extension = ".webm"
+
+    if guessed_extension:
+        uploaded_file.name = f"{filename}{guessed_extension}"
+
+    return uploaded_file
 
 
 def parse_archived_flag(value, default=False):
@@ -158,9 +191,11 @@ def create_chat_message(request):
 
     logger.info(f"Normalized data: {normalized_data}")
 
+    uploaded_voice_file = None
     if "voice_file" in request.FILES:
-        normalized_data["voice_file"] = request.FILES["voice_file"]
-        logger.info(f"Voice file found: {request.FILES['voice_file'].name}")
+        uploaded_voice_file = ensure_voice_file_extension(request.FILES["voice_file"])
+        normalized_data["voice_file"] = uploaded_voice_file
+        logger.info(f"Voice file found: {uploaded_voice_file.name}")
 
     try:
         validated_data = ChatMessageRequest(**normalized_data)
@@ -178,8 +213,8 @@ def create_chat_message(request):
         else:
             serializer_data[key] = value
 
-    if "voice_file" in request.FILES:
-        serializer_data["voice_file"] = request.FILES["voice_file"]
+    if uploaded_voice_file is not None:
+        serializer_data["voice_file"] = uploaded_voice_file
 
     serializer = ChatMessageCreateSerializer(data=serializer_data)
     if not serializer.is_valid():
@@ -189,7 +224,7 @@ def create_chat_message(request):
     input_type = serializer.validated_data.get("input_type", "text")
     question = validated_data.question
     voice_file = serializer.validated_data.get("voice_file", None)
-    document_type = validated_data.file_type
+    document_type = validated_data.file_type or serializer.validated_data.get("document_type")
     doc_id = serializer.validated_data.get("doc_id")
 
     if session_id:
@@ -228,13 +263,14 @@ def create_chat_message(request):
             if "unavailable" in error_msg or "corrupted" in error_msg or "not installed" in error_msg:
                 return error_response(
                     error_msg,
-                    error_code="VOICE_UNAVAILABLE"
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    error_code="VOICE_UNAVAILABLE",
                 )
             else:
                 return error_response(
                     "Failed to process voice input. Please try again or use text input.",
+                    data={"details": error_msg},
                     error_code="AUDIO_PROCESSING_ERROR",
-                    data={"details": error_msg}
                 )
         finally:
             if temp_voice_path and os.path.exists(temp_voice_path):
@@ -295,7 +331,7 @@ def get_chat_message(request, session_id, message_id):
 def delete_chat_session(request, session_id):
     session = get_object_or_404(ChatSession, id=session_id, user=request.user)
     session.delete()
-    return success_response("Chat session deleted successfully", {}, status.HTTP_204_NO_CONTENT)
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @api_view(["PATCH"])
@@ -406,16 +442,15 @@ def bump_chat_session(request, session_id):
 @handle_exception
 def enqueue_question(request):
     """
-    Enqueue a question for async processing.
+    Enqueue a question for async processing via Celery.
     
     Request body:
         - question: str (required)
         - file_type: str (optional)
         - doc_id: str (optional)
-        - priority: int (optional, 1-10, lower = higher priority)
         
     Returns:
-        job_id: str - use this to poll for results
+        job_id: str - Celery task ID, use this to poll for results
     """
     from .utils import ask_question
     
@@ -432,7 +467,6 @@ def enqueue_question(request):
         session_id=body.get("session_id"),
         doc_id=body.get("doc_id"),
         async_processing=True,
-        priority=body.get("priority", 5),
     )
     
     return success_response("Question enqueued successfully", result)
@@ -442,49 +476,82 @@ def enqueue_question(request):
 @handle_exception
 def get_queue_job_status(request, job_id):
     """
-    Get status of an enqueued job.
+    Get status of a Celery task.
     
     Returns:
-        status: pending | processing | completed | failed
+        status: PENDING | STARTED | SUCCESS | FAILURE
         result: The answer if completed
         error: Error message if failed
     """
-    from base.services.agent.rag.queue_manager import get_query_queue
+    from celery.result import AsyncResult
+    from app.core.celery import celery_app
+
+    async_result = AsyncResult(job_id, app=celery_app)
     
-    queue = get_query_queue()
-    job = queue.get_job_status(job_id)
+    if async_result.status == "PENDING":
+        return success_response("Job is pending", {
+            "job_id": job_id,
+            "status": "pending",
+        })
     
-    if job is None:
-        return error_response("Job not found", status.HTTP_404_NOT_FOUND)
+    if async_result.status == "STARTED":
+        return success_response("Job is processing", {
+            "job_id": job_id,
+            "status": "processing",
+        })
     
-    response_data = {
-        "job_id": job.job_id,
-        "status": job.status.value,
-        "question": job.question[:100],
-        "created_at": job.created_at,
-        "started_at": job.started_at,
-        "completed_at": job.completed_at,
-    }
+    if async_result.status == "SUCCESS":
+        return success_response("Job completed", {
+            "job_id": job_id,
+            "status": "completed",
+            "result": async_result.result,
+        })
     
-    if job.status.value == "completed":
-        response_data["result"] = job.result
-    elif job.status.value == "failed":
-        response_data["error"] = job.error
+    if async_result.status == "FAILURE":
+        return success_response("Job failed", {
+            "job_id": job_id,
+            "status": "failed",
+            "error": str(async_result.result),
+        })
     
-    return success_response("Job status retrieved", response_data)
+    return success_response("Job status", {
+        "job_id": job_id,
+        "status": async_result.status.lower(),
+    })
 
 
 @api_view(["GET"])
 @handle_exception
 def get_queue_stats(request):
     """
-    Get queue statistics.
+    Get Celery worker statistics. SuperAdmin only (admin dashboard).
     """
-    from base.services.agent.rag.queue_manager import get_query_queue
-    
-    queue = get_query_queue()
-    stats = queue.get_queue_stats()
-    
+    permission_error = require_superadmin(request)
+    if permission_error:
+        return permission_error
+
+    from app.core.celery import celery_app
+
+    try:
+        inspect = celery_app.control.inspect()
+        active = inspect.active() or {}
+        reserved = inspect.reserved() or {}
+        scheduled = inspect.scheduled() or {}
+
+        total_active = sum(len(tasks) for tasks in active.values())
+        total_reserved = sum(len(tasks) for tasks in reserved.values())
+        total_scheduled = sum(len(tasks) for tasks in scheduled.values())
+
+        stats = {
+            "active_tasks": total_active,
+            "reserved_tasks": total_reserved,
+            "scheduled_tasks": total_scheduled,
+            "workers": list(active.keys()),
+        }
+    except Exception as e:
+        logger.warning(f"Failed to get Celery stats: {e}")
+        stats = {"active_tasks": 0, "reserved_tasks": 0, "scheduled_tasks": 0, "workers": []}
+
     return success_response("Queue stats retrieved", stats)
 
 
@@ -492,19 +559,12 @@ def get_queue_stats(request):
 @handle_exception
 def cancel_queue_job(request, job_id):
     """
-    Cancel a pending job.
+    Cancel (revoke) a pending Celery task.
     """
-    from base.services.agent.rag.queue_manager import get_query_queue
-    
-    queue = get_query_queue()
-    cancelled = queue.cancel_job(job_id)
-    
-    if not cancelled:
-        return error_response(
-            "Job not found or cannot be cancelled (already processing/completed)",
-            status.HTTP_400_BAD_REQUEST
-        )
-    
+    from app.core.celery import celery_app
+
+    celery_app.control.revoke(job_id, terminate=False, signal="SIGTERM")
+
     return success_response("Job cancelled successfully", {"job_id": job_id})
 
 
@@ -590,7 +650,7 @@ def submit_feedback(request):
 @handle_exception
 def list_feedback(request):
     """
-    List all feedback records. SuperAdmin access only.
+    List all feedback records. Admin and SuperAdmin access (not plain User/UserDownload).
 
     Query params:
         limit  : int (default 100)
@@ -599,16 +659,9 @@ def list_feedback(request):
     """
     from user.models import User as UserModel  # local import to avoid circular
 
-    # Permission check — only superadmin group
-    user = request.user
-    if not (user.is_authenticated and (
-        user.is_staff or user.is_superuser or
-        user.groups.filter(name__iexact="superadmin").exists()
-    )):
-        return error_response(
-            "Permission denied.",
-            status_code=status.HTTP_403_FORBIDDEN,
-        )
+    permission_error = require_admin_or_superadmin(request)
+    if permission_error:
+        return permission_error
 
     try:
         limit = int(request.query_params.get("limit", 100))

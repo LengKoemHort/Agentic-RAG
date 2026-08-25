@@ -51,11 +51,13 @@ class DocumentConverter:
         try:
             logger.info(f"Converting {input_path} to PDF using conversion API...")
 
-            # Use the conversion API
+            # Use the conversion API (ASCII-safe filename so non-ASCII on-disk
+            # names never corrupt the multipart request)
             with open(input_path, "rb") as f:
+                ext = os.path.splitext(str(input_path))[1].lower() or ".docx"
                 response = requests.post(
                     settings.DOC_CONVERTER_URL,
-                    files={"file": f}
+                    files={"file": (f"document{ext[:10]}", f)}
                 )
 
             if response.status_code == 200:

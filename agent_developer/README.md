@@ -6,7 +6,7 @@ A **Django 5 + Django REST Framework** backend powering the DocBot enterprise in
 
 ## ✨ Features
 
-- 🤖 **Agentic RAG** — Multi-step retrieval with planner, sub-query expansion, reranking, confidence gating, and self-verification before answering
+- 🤖 **Agentic RAG** — Multi-pass retrieval with reranking, confidence gating, and abstention before answering
 - 🔍 **Hybrid Search** — BGE-M3 dense embeddings + BM25 sparse retrieval fused over Qdrant
 - 📚 **Document Ingestion** — PDF, DOCX, PPTX, XLSX, images (OCR), and more via Docling/Unstructured
 - 🗄️ **Vector Store** — Qdrant with `is_active` soft-delete filtering, language-aware retrieval
@@ -15,7 +15,7 @@ A **Django 5 + Django REST Framework** backend powering the DocBot enterprise in
 - 🔐 **Auth** — JWT tokens + optional LDAP/Active Directory integration
 - 🏢 **Multi-tenant** — Departments, document types, per-user access control
 - 📊 **Feedback** — User thumbs up/down ratings stored in PostgreSQL
-- 🐳 **Docker-ready** — Full docker-compose setup with Nginx, PostgreSQL, Redis, Qdrant, Ollama
+- 🐳 **Docker-ready** — Full docker-compose setup with PostgreSQL, Redis, and Qdrant
 
 ---
 
@@ -28,13 +28,13 @@ A **Django 5 + Django REST Framework** backend powering the DocBot enterprise in
 | Database | PostgreSQL (psycopg2) |
 | Vector DB | Qdrant 1.12 |
 | Cache / Queue | Redis + Celery |
-| LLM | Ollama (`gemma3:27b` — local) |
+| LLM | Ollama (`gemma4:e2b-mlx` — local) |
 | Embedding | BGE-M3 (FlagEmbedding) |
 | Reranker | BGE-Reranker-v2-m3 |
 | RAG Framework | LangChain + langchain-ollama |
 | OCR | Surya OCR + faster-whisper |
 | Auth | JWT (simplejwt) + django-auth-ldap |
-| Server | Gunicorn + Nginx |
+| Server | Gunicorn + WhiteNoise |
 
 ---
 
@@ -43,7 +43,7 @@ A **Django 5 + Django REST Framework** backend powering the DocBot enterprise in
 ### Prerequisites
 
 - **Docker** and **Docker Compose**
-- **Ollama** running locally with `gemma3:27b` pulled
+- **Ollama** running locally with `gemma4:e2b-mlx` pulled
 - BGE-M3 model downloaded to `app/models/bge-m3/`
 - BGE-Reranker-v2-m3 downloaded to `app/models/bge-reranker-v2-m3/`
 
@@ -65,7 +65,7 @@ QDRANT_PORT=6333
 
 # Ollama LLM
 OLLAMA_BASE_URL=http://ollama:11434
-OLLAMA_MODEL=gemma3:27b
+OLLAMA_MODEL=gemma4:e2b-mlx
 
 # Model paths (inside container)
 BGE_M3_MODEL_PATH=/usr/src/app/models/bge-m3
@@ -86,35 +86,34 @@ docker-compose up --build
 ```
 
 This starts:
-- **Django API** on port `8000`
+- **Django API** on port `8001`
 - **PostgreSQL** database
 - **Redis** cache + Celery broker
 - **Qdrant** vector database on port `6333`
-- **Nginx** reverse proxy on port `80/443`
 
 ### 3. Apply migrations
 
 ```bash
-docker-compose exec app python manage.py migrate
+docker-compose exec web python manage.py migrate
 ```
 
 ### 4. Create a superuser
 
 ```bash
-docker-compose exec app python manage.py createsuperuser
+docker-compose exec web python manage.py createsuperuser
 ```
 
 ### 5. Access the API
 
-- **API root**: `http://localhost:8000/api/v1/`
-- **Health check**: `http://localhost:8000/health/`
-- **Django admin**: `http://localhost:8000/admin/`
+- **API root**: `http://localhost:8001/api/`
+- **Health check**: `http://localhost:8001/health/`
+- **Django admin**: `http://localhost:8001/admin/`
 
 ---
 
 ## 📡 API Endpoints
 
-All endpoints are prefixed with `/api/v1/`.
+All endpoints are prefixed with `/api/`.
 
 ### Authentication
 | Method | Endpoint | Description |
@@ -230,8 +229,7 @@ Streaming Response to Client
 | File | Purpose |
 |---|---|
 | `config.py` | All configurable thresholds and settings |
-| `planner.py` | Intent classification + sub-query generation |
-| `tools.py` | `hybrid_search`, `rerank`, `get_chunk`, `summarize_table`, `confidence_score` |
+| `tools.py` | `hybrid_search`, `rerank`, `get_chunk`, `confidence_score` |
 | `retriever.py` | Multi-pass retrieval orchestration |
 | `agent.py` | Full agentic pipeline coordinator |
 | `vector_store.py` | Qdrant upsert + hybrid search |
@@ -251,14 +249,13 @@ agent_developer/
 ├── base/
 │   ├── services/
 │   │   └── agent/rag/           # Agentic RAG pipeline modules
+│   ├── ldap/                    # LDAP bootstrap data
 │   └── utils/                   # api_response helpers, etc.
 ├── chat/                        # Chat sessions, messages, streaming, feedback
 ├── department/                  # Department management
 ├── docs_type/                   # Document type management
 ├── document/                    # Document upload, indexing, versioning
 ├── user/                        # User auth, profiles, LDAP
-├── ldap/                        # LDAP health & utilities
-├── nginx/                       # Nginx config for production
 ├── docker-compose.yml           # Full stack docker-compose
 ├── Dockerfile                   # App container image
 ├── requirements.txt             # Python dependencies
@@ -297,7 +294,7 @@ agent_developer/
 | `QDRANT_HOST` | Qdrant host (default: `qdrant`) |
 | `QDRANT_PORT` | Qdrant port (default: `6333`) |
 | `OLLAMA_BASE_URL` | Ollama API base URL |
-| `OLLAMA_MODEL` | Model name (default: `gemma3:27b`) |
+| `OLLAMA_MODEL` | Model name (default: `gemma4:e2b-mlx`) |
 | `BGE_M3_MODEL_PATH` | Path to BGE-M3 model |
 | `RERANKER_MODEL_PATH` | Path to reranker model |
 
@@ -307,13 +304,10 @@ agent_developer/
 |---|---|---|
 | `AGENTIC_RAG_ENABLED` | `True` | Enable/disable agentic pipeline |
 | `AGENTIC_TOP_K_BROAD` | `40` | Pass A retrieval count |
-| `AGENTIC_TOP_K_SUBQUERY` | `20` | Per sub-query retrieval count |
 | `AGENTIC_TOP_K_RERANK` | `15` | Final reranked chunks count |
 | `AGENTIC_CONFIDENCE_THRESHOLD_EN` | `0.30` | Confidence cutoff for English |
 | `AGENTIC_CONFIDENCE_THRESHOLD_KM` | `0.25` | Confidence cutoff for Khmer |
-| `AGENTIC_MAX_SUBQUERIES` | `3` | Max sub-queries per question |
 | `AGENTIC_MAX_RETRIES` | `2` | Retrieval retry attempts |
-| `AGENTIC_VERIFICATION_ENABLED` | `True` | Enable self-verification step |
 
 ### Queue
 
@@ -339,22 +333,21 @@ agent_developer/
 
 | Service | Image | Port | Description |
 |---|---|---|---|
-| `app` | Custom (Dockerfile) | `8000` | Django API |
+| `web` | Custom (Dockerfile) | `8001` | Django API |
 | `db` | `postgres:15` | `5432` | PostgreSQL |
 | `redis` | `redis:7` | `6379` | Cache + Celery broker |
 | `qdrant` | `qdrant/qdrant` | `6333` | Vector database |
-| `nginx` | `nginx:alpine` | `80/443` | Reverse proxy |
 | `ollama` | `ollama/ollama` | `11434` | Local LLM server |
 
 ---
 
 ## 🔄 Changing the LLM
 
-The default model is **`gemma3:27b`** via Ollama. To change:
+The default model is **`gemma4:e2b-mlx`** via Ollama. To change:
 
 1. Update `OLLAMA_MODEL` in `.env.dev`
 2. Pull the new model: `docker-compose exec ollama ollama pull <model-name>`
-3. Restart the app: `docker-compose restart app`
+3. Restart the app: `docker-compose restart web`
 
 To use a different LLM provider (OpenAI, Gemini, etc.):
 - See [`base/services/agent/rag/README.md`](base/services/agent/rag/README.md)
@@ -366,7 +359,7 @@ To use a different LLM provider (OpenAI, Gemini, etc.):
 ## 🧪 Running Tests
 
 ```bash
-docker-compose exec app python manage.py test
+docker-compose exec web python manage.py test
 ```
 
 ---
@@ -375,5 +368,4 @@ docker-compose exec app python manage.py test
 
 - [Frontend README](../agent_client/README.md)
 - [RAG Service README](base/services/agent/rag/README.md)
-- [NGINX Setup](NGINX_SETUP.md)
 - [LDAP Group Mapping](LDAP_GROUP_MAPPING.md)

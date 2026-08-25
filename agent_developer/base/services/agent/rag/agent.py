@@ -4,46 +4,42 @@ Agentic RAG Orchestrator.
 Full pipeline
 ─────────────
 1. Language gate    Detect query language; reject if not km / en / multi.
-2. Plan             LLM-based intent classification + sub-query generation.
-3. Multi-step retrieve
+2. Multi-pass retrieve
                     Pass A  (broad, top_k=40)
-                    Pass B  (sub-queries, merged + deduped)
                     Pass C  (rerank → top 15)
-4. Retry            If retrieval is empty, retry with a broader (no-subquery) plan.
-5. Confidence gate  Compute retrieval confidence; return {} below threshold.
-6. Convert          Translate ranked chunks into the dict format expected by
-                    ResponseGenerationService.response() — identical to the
-                    output of get_related_docs().
+3. Retry            If retrieval is empty, retry with a broader (no-filter) search.
+4. Confidence gate  Compute retrieval confidence; if below threshold, translate query
+                    to the other language (km↔en), re-retrieve, re-check.
+5. Convert          Translate ranked chunks into the dict format expected by
+                    ResponseGenerationService.response().
 
 Integration with generative.py
 ────────────────────────────────
 ResponseGenerationService.__init__() creates an AgenticRAG instance and stores
-it as self.agentic_rag.  In response(), the single line:
+it as self.agentic_rag.  The classic get_related_docs() path has been removed;
+response() now calls:
 
-    related_docs = self.get_related_docs(...)
+    related_docs = self.agentic_rag.get_docs(...)
 
-is replaced with:
-
-    related_docs = self.agentic_rag.get_docs(...)  # if enabled
-    # else falls back to self.get_related_docs(...)
-
-The return value is 100 % compatible with the existing downstream processing
-(llm_content routing, follow-up question generation, history saving, etc.).
+directly.  The return value is 100 % compatible with the existing downstream
+processing (llm_content routing, follow-up question generation, history
+saving, etc.).
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Dict, List, Optional
+from langchain_core.messages import HumanMessage
 
 from .config import (
-    AGENTIC_RAG_ENABLED,
+    CONFIDENCE_REJECT_FLOOR,
     CONFIDENCE_THRESHOLD_EN,
     CONFIDENCE_THRESHOLD_KM,
     MAX_RETRIES,
     SUPPORTED_LANGUAGES,
 )
-from .planner import QueryPlan, QueryPlanner
 from .retriever import AgenticRetriever
 from .tools import RAGTools
 
@@ -53,10 +49,10 @@ logger = logging.getLogger(__name__)
 class AgenticRAG:
     """
     Agentic RAG orchestrator that replaces single-pass retrieval with a
-    planned, multi-step, confidence-gated pipeline.
+    multi-pass, confidence-gated pipeline.
 
     The public entry point is :meth:`get_docs`, which returns a dict in the
-    same format as ``ResponseGenerationService.get_related_docs()``.
+    format expected by ``ResponseGenerationService.response()``.
     """
 
     def __init__(self, vector_service, llm) -> None:
@@ -67,9 +63,8 @@ class AgenticRAG:
         """
         self.llm = llm
         self.tools = RAGTools(vector_service, llm)
-        self.planner = QueryPlanner(llm)
         self.retriever = AgenticRetriever(self.tools)
-        logger.info("[AgenticRAG] Initialized (planner + tools + retriever)")
+        logger.info("[AgenticRAG] Initialized (tools + retriever)")
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -92,10 +87,10 @@ class AgenticRAG:
             language:        Detected language code ("km" | "en" | "multi").
 
         Returns:
-            A ``combined_chunks`` dict identical to
-            ``ResponseGenerationService.get_related_docs()``'s return value,
-            or ``{}`` when confidence is too low / language is unsupported /
-            no results are found.
+            A ``combined_chunks`` dict with the format expected by
+            ``ResponseGenerationService.response()``, or ``{}`` when
+            confidence is too low / language is unsupported / no results
+            are found.
 
         Combined_chunks format::
 
@@ -108,182 +103,179 @@ class AgenticRAG:
                 }
             }
         """
+        if doc_id and collection_name:
+            logger.info(
+                f"[AgenticRAG] doc-scoped retrieval for doc_id={doc_id}; ignoring collection hint '{collection_name}' and searching across collections"
+            )
+            collection_name = None
+
         logger.info(
             f"[AgenticRAG] get_docs: question='{question[:80]}' "
             f"lang={language} collection={collection_name} doc_id={doc_id}"
         )
 
-        # ── 1. Language gate ──────────────────────────────────────────────────
+        _start = time.perf_counter()
+        # ── 1. Language gate ──────────────────────────────────────────────
         if language not in SUPPORTED_LANGUAGES:
             logger.warning(f"[AgenticRAG] Unsupported language '{language}' — rejecting")
             return {}
 
-        # ── 2. Plan ───────────────────────────────────────────────────────────
-        plan: QueryPlan = self.planner.plan(question, language)
-        logger.info(
-            f"[AgenticRAG] Plan: intent={plan.intent}  "
-            f"sub_queries={plan.sub_queries}  needs_table={plan.needs_table}"
-        )
-
-        # ── 3+4. Multi-step retrieval with retry ──────────────────────────────
+        # ── 2. Multi-pass retrieval with retry ────────────────────────────
+        filters = self._language_filters(language)
         top_chunks = self._retrieve_with_retry(
             question=question,
-            plan=plan,
+            filters=filters,
             collection_name=collection_name,
             doc_id=doc_id,
         )
 
-        if not top_chunks:
-            logger.warning("[AgenticRAG] No chunks after all retrieval attempts")
-            return {}
-
-        # ── 5. Confidence gate ────────────────────────────────────────────────
         threshold = CONFIDENCE_THRESHOLD_KM if language == "km" else CONFIDENCE_THRESHOLD_EN
-        confidence = self.tools.confidence_score(question, top_chunks)
 
-        if confidence < threshold:
-            logger.warning(
-                f"[AgenticRAG] Confidence {confidence:.4f} < threshold {threshold:.4f} "
-                f"— returning empty (no-info path)"
+        # Track the best-scoring attempt seen so far. If nothing ever clears
+        # the confident-answer threshold but something clears the reject
+        # floor, that best top-1 chunk is returned so the caller can ask the
+        # user a clarifying follow-up instead of guessing further.
+        best_chunks: List[dict] = []
+        best_confidence = 0.0
+
+        if not top_chunks:
+            logger.warning("[AgenticRAG] No chunks after retrieval — will try translated query")
+        else:
+            confidence = self.tools.confidence_score(question, top_chunks)
+            if confidence >= threshold:
+                logger.info(f"[AgenticRAG] Confidence {confidence:.4f} >= {threshold:.4f} — proceeding")
+                return self._to_combined_docs(top_chunks, confidence=confidence)
+            logger.warning(f"[AgenticRAG] Confidence {confidence:.4f} < threshold {threshold:.4f}")
+            best_chunks, best_confidence = top_chunks, confidence
+
+        # Below threshold: translate the query to the other language and
+        # retry retrieval before giving up.
+        other_lang = "en" if language == "km" else "km"
+        threshold = CONFIDENCE_THRESHOLD_KM if other_lang == "km" else CONFIDENCE_THRESHOLD_EN
+        translated = self._translate(question, language, other_lang)
+        if translated and translated != question:
+            logger.info(f"[AgenticRAG] Translated query ({language}->{other_lang}): '{translated}'")
+            filters2 = self._language_filters(other_lang)
+            top_chunks2 = self._retrieve_with_retry(
+                translated, filters2, collection_name, doc_id
             )
-            return {}
+            if top_chunks2:
+                confidence2 = self.tools.confidence_score(translated, top_chunks2)
+                if confidence2 >= threshold:
+                    logger.info(f"[AgenticRAG] Confidence after translate {confidence2:.4f} >= {threshold:.4f} — proceeding")
+                    return self._to_combined_docs(top_chunks2, confidence=confidence2)
+                logger.warning(f"[AgenticRAG] Confidence after translate {confidence2:.4f} < threshold {threshold:.4f}")
+                if confidence2 > best_confidence:
+                    best_chunks, best_confidence = top_chunks2, confidence2
+            else:
+                logger.warning("[AgenticRAG] No chunks after translation either")
 
-        logger.info(
-            f"[AgenticRAG] Confidence {confidence:.4f} ≥ {threshold:.4f} — proceeding"
+        # Still below the confident-answer threshold after translation.
+        #   - best_confidence >= CONFIDENCE_REJECT_FLOOR: not confident enough
+        #     to answer outright, but not garbage either — return the top-1
+        #     chunk only, so the caller can ask the user a clarifying
+        #     follow-up question grounded in it.
+        #   - best_confidence < CONFIDENCE_REJECT_FLOOR (or nothing found at
+        #     all): reject automatically.
+        if best_chunks and best_confidence >= CONFIDENCE_REJECT_FLOOR:
+            logger.warning(
+                f"[AgenticRAG] Confidence {best_confidence:.4f} is between the reject floor "
+                f"{CONFIDENCE_REJECT_FLOOR:.4f} and the answer threshold — returning top-1 chunk "
+                f"only for a clarifying follow-up."
+            )
+            return self._to_combined_docs(best_chunks[:1], confidence=best_confidence)
+
+        logger.warning(
+            f"[AgenticRAG] Confidence {best_confidence:.4f} below reject floor "
+            f"{CONFIDENCE_REJECT_FLOOR:.4f} (or nothing retrieved) — rejecting automatically."
         )
-
-        # ── 6. Convert to get_related_docs() format ───────────────────────────
-        return self._to_combined_docs(top_chunks)
+        return {}
 
     # ── Private: retrieval with retry ─────────────────────────────────────────
 
     def _retrieve_with_retry(
         self,
         question: str,
-        plan: QueryPlan,
-        collection_name: Optional[str],
-        doc_id: Optional[str],
+        filters: Dict[str, object],
+        collection_name: Optional[str] = None,
+        doc_id: Optional[str] = None,
     ) -> List[dict]:
-        """
-        Call :meth:`AgenticRetriever.retrieve` up to ``MAX_RETRIES + 1`` times.
-
-        On the first empty result, retries with a simplified plan
-        (sub_queries cleared) for a broader search.
-        """
-        current_plan = plan
-        attempts = MAX_RETRIES + 1
-
-        for attempt in range(attempts):
+        """Multi-pass retrieval with retry loop."""
+        for attempt in range(MAX_RETRIES + 1):
             chunks = self.retriever.retrieve(
                 question=question,
-                plan=current_plan,
+                filters=filters,
                 collection_name=collection_name,
                 doc_id=doc_id,
             )
-
             if chunks:
-                if attempt > 0:
-                    logger.info(f"[AgenticRAG] Retrieval succeeded on attempt {attempt + 1}")
                 return chunks
-
-            # Still empty — simplify plan for the next attempt
-            if attempt < attempts - 1:
-                logger.info(
-                    f"[AgenticRAG] Empty retrieval on attempt {attempt + 1}, "
-                    f"retrying with broader plan"
-                )
-                # Build a broader plan: keep language filters, drop sub-queries
-                from dataclasses import replace as dc_replace
-                current_plan = dc_replace(current_plan, sub_queries=[])
-
-        logger.warning(f"[AgenticRAG] All {attempts} retrieval attempts returned 0 chunks")
+            if attempt < MAX_RETRIES:
+                logger.info(f"[AgenticRAG] Retry {attempt+1}/{MAX_RETRIES} with broader search")
+                filters = {}
         return []
+
+    # ── Private: helpers ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _language_filters(language: str) -> Dict[str, List[str]]:
+        """Qdrant language filter for the detected language (km/en/multi)."""
+        if language == "km":
+            return {"language": ["km", "multi"]}
+        if language == "en":
+            return {"language": ["en", "multi"]}
+        return {}   # "multi" or unknown → no language restriction
+
+    # ── Private: query translation ────────────────────────────────────────────
+
+    def _translate(self, text: str, src_lang: str, dst_lang: str) -> Optional[str]:
+        lang_map = {"km": "Khmer", "en": "English"}
+        prompt = (
+            f"Translate the following {lang_map.get(src_lang, src_lang)} text "
+            f"to {lang_map.get(dst_lang, dst_lang)}. "
+            f"Return ONLY the translation, no explanations.\n\n{text}"
+        )
+        try:
+            msg = self.llm.invoke([HumanMessage(content=prompt)])
+            return (msg.content or "").strip()
+        except Exception as e:
+            logger.warning(f"[AgenticRAG] Translation failed: {e}")
+            return None
 
     # ── Private: format conversion ────────────────────────────────────────────
 
     @staticmethod
-    def _to_combined_docs(chunks: List[dict]) -> Dict[str, Any]:
-        """
-        Convert a flat list of reranked chunk dicts into the
-        ``combined_chunks`` format produced by
-        ``ResponseGenerationService.get_related_docs()``.
-
-        This format is consumed directly by the downstream processing in
-        ``response()`` including:
-          - Score thresholding
-          - Django active-document filter
-          - llm_content routing (header == "Content")
-          - Follow-up question generation
-          - History saving
-
-        Chunk fields preserved (exactly as response() expects):
-
-        .. code-block:: python
-
-            {
-                "id":          int     # hash(chunk_id) % 10000
-                "content":     str     # clean body text
-                "page_content":str     # full markitdown text (may have "# Header" prefix)
-                "page":        int     # page_number
-                "chunk_index": int
-                "header":      str     # section heading (key for llm_content routing)
-                "file_name":   str
-                "score":       float   # _rerank_score if available, else RRF score
-                "has_table":   bool
-            }
-        """
-        doc_map: Dict[str, Dict[str, Any]] = {}
-
-        for chunk in chunks:
-            source = chunk.get("source") or chunk.get("chunk_id", "unknown")
-
-            if source not in doc_map:
-                doc_map[source] = {
-                    "file_name": chunk.get("file_name", "Document"),
-                    "combined_text": "",
-                    "chunks": [],
-                    "max_score": 0.0,
-                }
-
-            chunk_score = float(
-                chunk.get("_rerank_score") or chunk.get("score") or 0.0
+    def _to_combined_docs(chunks: List[dict], confidence: Optional[float] = None) -> Dict[str, Any]:
+        """Group chunks by source for ResponseGenerationService, normalizing field names."""
+        grouped = {}
+        for c in chunks:
+            chunk_score = (
+                confidence
+                if confidence is not None
+                else float(c["_rerank_score"] if c.get("_rerank_score") is not None else c.get("score", 0.0))
             )
-
             normalized = {
-                "id": hash(chunk.get("chunk_id", "") or source) % 10000,
-                "content": chunk.get("content") or chunk.get("page_content", ""),
-                "page_content": chunk.get("page_content") or chunk.get("content", ""),
-                "page": int(chunk.get("page_number") or 1),
-                "chunk_index": int(chunk.get("chunk_index") or 0),
-                "header": chunk.get("header", ""),
-                "file_name": chunk.get("file_name", "Document"),
+                "content": c.get("content") or c.get("page_content", ""),
+                "page_content": c.get("page_content", ""),
+                "page": int(c.get("page_number") or c.get("page", 1)),
+                "header": c.get("header", ""),
+                "header_level": int(c.get("header_level", 1)),
+                "chunk_index": int(c.get("chunk_index", 0)),
+                "has_table": bool(c.get("has_table", False)),
                 "score": chunk_score,
-                "has_table": bool(chunk.get("has_table", False)),
+                "file_name": c.get("file_name", "Document"),
+                "source": c.get("source", "unknown"),
+                "language": c.get("language", ""),
+                "content_type": c.get("content_type", "text"),
             }
-
-            doc_map[source]["chunks"].append(normalized)
-            doc_map[source]["max_score"] = max(
-                doc_map[source]["max_score"], chunk_score
-            )
-
-        # Sort chunks within each document by position
-        for doc in doc_map.values():
-            doc["chunks"].sort(key=lambda c: (c["chunk_index"], c["id"]))
-            doc["combined_text"] = "\n\n".join(
-                f"{c['header']}\n{c['content']}" for c in doc["chunks"]
-            )
-
-        # Sort documents by max_score descending
-        sorted_docs = dict(
-            sorted(doc_map.items(), key=lambda kv: kv[1]["max_score"], reverse=True)
-        )
-
-        logger.info(
-            f"[AgenticRAG] Returning {len(sorted_docs)} doc(s)  "
-            + (
-                f"top_score={next(iter(sorted_docs.values()))['max_score']:.4f}"
-                if sorted_docs
-                else "no docs"
-            )
-        )
-        return sorted_docs
+            src = normalized["source"]
+            if src not in grouped:
+                grouped[src] = {
+                    "file_name": normalized["file_name"],
+                    "max_score": 0.0,
+                    "chunks": [],
+                }
+            grouped[src]["chunks"].append(normalized)
+            grouped[src]["max_score"] = max(grouped[src]["max_score"], normalized["score"])
+        logger.info(f"[AgenticRAG] Returning {len(grouped)} doc(s)")
+        return grouped

@@ -12,7 +12,7 @@ from typing import Any, Dict
 
 class JSONFormatter(logging.Formatter):
     """Format logs as JSON for easy parsing and aggregation"""
-    
+
     def format(self, record: logging.LogRecord) -> str:
         """Format log record as JSON"""
         log_data: Dict[str, Any] = {
@@ -24,11 +24,11 @@ class JSONFormatter(logging.Formatter):
             "function": record.funcName,
             "line": record.lineno,
         }
-        
+
         # Include exception info if present
         if record.exc_info:
             log_data["exception"] = self.formatException(record.exc_info)
-        
+
         # Include extra fields
         if hasattr(record, 'request_id'):
             log_data["request_id"] = record.request_id
@@ -36,7 +36,7 @@ class JSONFormatter(logging.Formatter):
             log_data["user_id"] = record.user_id
         if hasattr(record, 'extra'):
             log_data["extra"] = record.extra
-        
+
         return json.dumps(log_data)
 
 
@@ -95,15 +95,20 @@ def configure_logging(debug: bool = False) -> None:
         'version': 1,
         'disable_existing_loggers': False,
         'formatters': {
-            'verbose': {
+            # Console: colourised readable text (ANSI OK — goes to terminal)
+            'console': {
                 '()': ReadableFormatter if debug else JSONFormatter,
+            },
+            # File: clean text without ANSI — Promtail reads this
+            'file': {
+                'format': '[%(levelname)-8s] %(name)s:%(lineno)d - %(message)s',
             },
         },
         'handlers': {
             'console': {
                 'class': 'logging.StreamHandler',
                 'stream': sys.stdout,
-                'formatter': 'verbose',
+                'formatter': 'console',
                 'level': 'DEBUG' if debug else 'INFO',
             },
             'file': {
@@ -111,16 +116,18 @@ def configure_logging(debug: bool = False) -> None:
                 'filename': 'logs/app.log',
                 'maxBytes': 10485760,  # 10MB
                 'backupCount': 10,
-                'formatter': 'verbose',
+                'formatter': 'file',
                 'level': 'INFO',
+                'encoding': 'utf-8',
             },
             'security': {
                 'class': 'logging.handlers.RotatingFileHandler',
                 'filename': 'logs/security.log',
                 'maxBytes': 10485760,  # 10MB
-                'backupCount': 30,  # Keep more security logs
-                'formatter': 'verbose',
+                'backupCount': 30,
+                'formatter': 'file',
                 'level': 'WARNING',
+                'encoding': 'utf-8',
             },
         },
         'loggers': {
@@ -144,6 +151,12 @@ def configure_logging(debug: bool = False) -> None:
             },
             # Document logger
             'document': {
+                'handlers': ['console', 'file'],
+                'level': 'DEBUG' if debug else 'INFO',
+                'propagate': False,
+            },
+            # Base services logger (RAG pipeline, generative service, etc.)
+            'base': {
                 'handlers': ['console', 'file'],
                 'level': 'DEBUG' if debug else 'INFO',
                 'propagate': False,
@@ -173,6 +186,12 @@ def configure_logging(debug: bool = False) -> None:
             'django.request': {
                 'handlers': ['console', 'file'],
                 'level': 'ERROR',
+                'propagate': False,
+            },
+            # HTTP request lines from `runserver` (e.g. "GET /api/v1/ 200")
+            'django.server': {
+                'handlers': ['console', 'file'],
+                'level': 'INFO',
                 'propagate': False,
             },
         },

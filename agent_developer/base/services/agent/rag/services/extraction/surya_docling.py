@@ -4,12 +4,12 @@ import logging
 from pathlib import Path
 from PIL import Image
 from datetime import datetime
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Any
 import json
 import uuid
+from urllib.parse import urljoin
 
-from docling.document_converter import DocumentConverter
-import logging
+from ...config import CHUNK_SIZE, CHUNK_OVERLAP
 
 # Setup logging
 logging.basicConfig(
@@ -636,132 +636,6 @@ class SuryaOCR:
 
         return tables
     
-    def extract_with_layout(self, image: Image.Image) -> Dict:
-        """
-        Extract text with layout awareness
-        Groups text into: Title, Diagram Content, Body Text
-        
-        Returns:
-            Dict with structured layout-aware content
-        """
-        try:
-            if image.mode != 'RGB':
-                image = image.convert('RGB')
-            
-            # Preprocess image
-            processed_image = self.preprocess_image(image)
-            
-            # Get predictions with layout analysis
-            predictions = self.recognition([processed_image], det_predictor=self.detection)
-            
-            if not predictions or len(predictions) == 0:
-                return {
-                    'title': '',
-                    'diagram_content': [],
-                    'body_text': '',
-                    'lists': [],
-                    'full_text': ''
-                }
-            
-            # Extract text lines with positional information
-            text_lines = []
-            for line in predictions[0].text_lines:
-                bbox = line.bbox
-                text = self.clean_text(line.text)
-                
-                if text:
-                    text_lines.append({
-                        'text': text,
-                        'bbox': bbox,
-                        'y_pos': bbox.y1 if hasattr(bbox, 'y1') else 0,
-                        'x_pos': bbox.x1 if hasattr(bbox, 'x1') else 0,
-                        'height': (bbox.y2 - bbox.y1) if hasattr(bbox, 'y2') and hasattr(bbox, 'y1') else 0
-                    })
-            
-            if not text_lines:
-                return {
-                    'title': '',
-                    'diagram_content': [],
-                    'body_text': '',
-                    'lists': [],
-                    'full_text': ''
-                }
-            
-            # Sort by vertical position (top to bottom)
-            text_lines.sort(key=lambda x: x['y_pos'])
-            
-            # 1. IDENTIFY HEADER/TITLE (first 15% of page height)
-            image_height = image.height
-            header_threshold = image_height * 0.15
-            
-            title_lines = []
-            content_lines = []
-            
-            for line in text_lines:
-                if line['y_pos'] < header_threshold:
-                    title_lines.append(line['text'])
-                else:
-                    content_lines.append(line)
-            
-            title = " ".join(title_lines).strip() if title_lines else ""
-            
-            # 2. SEGMENT CONTENT INTO VISUAL vs BODY
-            # Heuristics: Look for short text blocks (diagram labels) vs long paragraphs
-            diagram_content = []
-            body_lines = []
-            
-            i = 0
-            while i < len(content_lines):
-                line = content_lines[i]
-                text = line['text']
-                text_length = len(text)
-                
-                # Diagram labels: short, often isolated, single line
-                # (typically < 50 chars, not part of paragraph flow)
-                if text_length < 50 and (i == len(content_lines) - 1 or 
-                                         abs(content_lines[i+1]['y_pos'] - line['y_pos']) > line['height'] * 2):
-                    diagram_content.append(text)
-                else:
-                    body_lines.append(text)
-                
-                i += 1
-            
-            # 3. DETECT LISTS (numbered or bulleted patterns)
-            lists = []
-            body_text_parts = []
-            
-            for text in body_lines:
-                # List pattern: starts with number, bullet, or symbol
-                if text and (text[0].isdigit() or text.startswith(('•', '-', '*', '○', '●'))):
-                    lists.append(text)
-                else:
-                    body_text_parts.append(text)
-            
-            body_text = "\n".join(body_text_parts)
-            
-            # 4. Format output
-            result = {
-                'title': title,
-                'diagram_content': diagram_content,
-                'body_text': body_text,
-                'lists': lists,
-                'full_text': "\n".join([line['text'] for line in text_lines])
-            }
-            
-            logger.info(f"Layout extraction: Title={len(title)} chars, Diagrams={len(diagram_content)}, Body={len(body_text)} chars")
-            
-            return result
-        
-        except Exception as e:
-            logger.error(f"Layout-aware extraction error: {e}")
-            return {
-                'title': '',
-                'diagram_content': [],
-                'body_text': '',
-                'lists': [],
-                'full_text': ''
-            }
-    
     def process_document(self, file_path: str, max_pages: Optional[int] = None, use_layout: bool = True) -> Dict:
         """
         Process PDF document with advanced OCR and layout analysis
@@ -1246,139 +1120,124 @@ def extract_document(file_path: str, output_dir: str, max_pages: Optional[int] =
     return True
 
 
-if __name__ == "__main__":
-    # Configuration - Updated for current project
-    import sys
-    import os
+def _resolve_extracted_image_output_dir(file_id: str) -> Optional[Path]:
+    """Return the output directory for extracted page images."""
+    try:
+        from django.conf import settings
+    except Exception:
+        return None
 
-    # Use the files from current directory
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    PDF_PATH = os.path.join(current_dir, "Eco_systemKH.pdf")
-    OUTPUT_DIR = os.path.join(current_dir, "Eco_systemKH_output_surya")
+    media_root = getattr(settings, "MEDIA_ROOT", None)
+    if not media_root:
+        return None
 
-    MAX_PAGES = None  # Start with first 3 pages for testing
-    USE_LAYOUT_AWARE = True  # Enable layout-aware extraction (like Gemini)
+    return Path(media_root) / "documents" / str(file_id) / "images"
 
-def extract_pdf_bytes(file_bytes: bytes, max_pages: Optional[int] = None, use_layout: bool = True) -> Dict:
-    """
-    Extract text from PDF bytes using Surya OCR
 
-    Args:
-        file_bytes: PDF content as bytes
-        max_pages: Maximum pages to process (None = all)
-        use_layout: Whether to use advanced layout-aware extraction
+def _build_image_link_metadata(file_id: str, page_number: Optional[int] = None) -> Dict[str, str]:
+    """Build stable image link metadata for vector-store payloads."""
+    media_url = "/media/"
+    try:
+        from django.conf import settings
+        media_url = str(getattr(settings, "MEDIA_URL", media_url))
+    except Exception:
+        pass
 
-    Returns:
-        Dictionary with extraction results
-    """
+    if not media_url.endswith("/"):
+        media_url += "/"
+
+    image_dir_rel = f"documents/{file_id}/images"
+    metadata = {
+        "image_directory_path": image_dir_rel,
+        "image_directory_url": urljoin(media_url, f"{image_dir_rel}/"),
+        "image_manifest_path": f"{image_dir_rel}/manifest.json",
+        "image_manifest_url": urljoin(media_url, f"{image_dir_rel}/manifest.json"),
+    }
+
+    if page_number is not None:
+        page_filename = f"page_{int(page_number):04d}.png"
+        page_rel_path = f"{image_dir_rel}/{page_filename}"
+        metadata["page_image_path"] = page_rel_path
+        metadata["page_image_url"] = urljoin(media_url, page_rel_path)
+
+    return metadata
+
+
+def _persist_extracted_page_images(
+    file_bytes: bytes,
+    file_id: str,
+    max_pages: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Persist rendered PDF page images for downstream inspection/usage."""
+    output_dir = _resolve_extracted_image_output_dir(file_id)
+    if output_dir is None:
+        return {"saved": 0, "output_dir": None}
+
     import tempfile
-    import os
 
-    # Create temporary file
-    with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as temp_file:
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
         temp_file.write(file_bytes)
         temp_file_path = temp_file.name
 
     try:
-        # Import SuryaOCR here to avoid CUDA initialization at module import time
-        ocr = SuryaOCR()
-        if not ocr.initialize():
-            return {'success': False, 'error': 'Failed to initialize OCR models'}
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz  # type: ignore[no-redef]
 
-        result = ocr.process_document(temp_file_path, max_pages, use_layout)
-        return result
+        output_dir.mkdir(parents=True, exist_ok=True)
+        for stale_png in output_dir.glob("page_*.png"):
+            try:
+                stale_png.unlink()
+            except OSError:
+                pass
 
+        pdf_document = fitz.open(temp_file_path)
+        try:
+            total_pages = pdf_document.page_count
+            pages_to_render = min(total_pages, max_pages) if max_pages else total_pages
+            saved_count = 0
+
+            zoom = 150 / 72
+            matrix = fitz.Matrix(zoom, zoom)
+
+            for page_idx in range(pages_to_render):
+                page = pdf_document[page_idx]
+                pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+                image_path = output_dir / f"page_{page_idx + 1:04d}.png"
+                pixmap.save(str(image_path))
+                saved_count += 1
+        finally:
+            pdf_document.close()
+
+        manifest_path = output_dir / "manifest.json"
+        manifest_payload = {
+            "file_id": str(file_id),
+            "pages_total": total_pages,
+            "pages_rendered": saved_count,
+            "generated_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        }
+        with open(manifest_path, "w", encoding="utf-8") as manifest_file:
+            json.dump(manifest_payload, manifest_file, ensure_ascii=False, indent=2)
+
+        return {
+            "saved": saved_count,
+            "output_dir": str(output_dir),
+            "manifest_path": str(manifest_path),
+        }
+    except Exception as exc:
+        logger.warning("Failed to persist extracted page images for %s: %s", file_id, exc)
+        return {"saved": 0, "output_dir": str(output_dir), "error": str(exc)}
     finally:
-        # Clean up temporary file
-        os.unlink(temp_file_path)
-
-
-def extract_pdf_to_langchain_docs(file_bytes: bytes, file_id: str, file_name: str, max_pages: Optional[int] = None, use_layout: bool = True):
-    """
-    Extract PDF and return LangChain documents for RAG processing
-
-    Args:
-        file_bytes: PDF content as bytes
-        file_id: Unique file identifier
-        file_name: Original file name
-        max_pages: Maximum pages to process (None = all)
-        use_layout: Whether to use advanced layout-aware extraction
-
-    Returns:
-        List of LangChain Document objects
-    """
-    from langchain_core.documents import Document as LangChainDocument
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-    import re
-    import logging
-    import uuid
-
-    logger = logging.getLogger(__name__)
-
-    # Initialize text splitter
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1024,
-        chunk_overlap=204,
-    )
-
-    try:
-        # Extract text using Surya OCR
-        result = extract_pdf_bytes(file_bytes, max_pages, use_layout)
-
-        if not result.get('success', False):
-            logger.error(f"Surya OCR failed for {file_name}: {result.get('error', 'Unknown error')}")
-            return []
-
-        documents = result.get('documents', [])
-        if not documents:
-            logger.warning(f"No documents extracted from {file_name}")
-            return []
-
-        # Process each page separately to maintain page integrity
-        langchain_docs = []
-        chunk_counter = 0
-
-        for doc in documents:
-            page_text = doc.get('full_text', doc.get('text', ''))
-            if not page_text.strip():
-                continue
-
-            page_number = doc['page_number']
-
-            # Split this page's text into chunks
-            page_chunks = text_splitter.split_text(page_text)
-
-            for chunk in page_chunks:
-                if chunk.strip():  # Only add non-empty chunks
-                    # Detect language (simplified version)
-                    detected_lang = 'km' if any('\u1780' <= char <= '\u17FF' for char in chunk) else 'en'
-
-                    doc_metadata = LangChainDocument(
-                        page_content=chunk,
-                        metadata={
-                            'source': file_id,
-                            'chunk_id': str(uuid.uuid4()),
-                            'page': page_number,  # Direct page number assignment
-                            'file_name': file_name,
-                            'language': detected_lang,
-                            'extraction_method': 'surya_ocr'
-                        }
-                    )
-                    langchain_docs.append(doc_metadata)
-                    chunk_counter += 1
-
-        logger.info(f"Successfully processed PDF {file_name}: {len(langchain_docs)} chunks from {len(documents)} pages")
-        return langchain_docs
-
-    except Exception as e:
-        logger.error(f"Error processing PDF {file_name}: {str(e)}")
-        return []
+        try:
+            os.unlink(temp_file_path)
+        except OSError:
+            pass
 
 
 # Main execution (for testing)
 if __name__ == "__main__":
     # Configuration - Updated for current project
-    import sys
     import os
 
     # Use the files from current directory
@@ -1451,8 +1310,8 @@ def extract_pdf_to_langchain_docs(file_bytes: bytes, file_id: str, file_name: st
 
     # Initialize text splitter
     text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1024,
-        chunk_overlap=204,
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
     )
 
     try:
@@ -1462,6 +1321,19 @@ def extract_pdf_to_langchain_docs(file_bytes: bytes, file_id: str, file_name: st
         if not result.get('success', False):
             logger.error(f"Surya OCR failed for {file_name}: {result.get('error', 'Unknown error')}")
             return []
+
+        image_store_result = _persist_extracted_page_images(
+            file_bytes=file_bytes,
+            file_id=file_id,
+            max_pages=max_pages,
+        )
+        if image_store_result.get("saved"):
+            logger.info(
+                "Stored %s extracted page images for %s at %s",
+                image_store_result["saved"],
+                file_name,
+                image_store_result.get("output_dir"),
+            )
 
         documents = result.get('documents', [])
         if not documents:
@@ -1495,7 +1367,8 @@ def extract_pdf_to_langchain_docs(file_bytes: bytes, file_id: str, file_name: st
                             'page': page_number,  # Direct page number assignment
                             'file_name': file_name,
                             'language': detected_lang,
-                            'extraction_method': 'surya_ocr'
+                            'extraction_method': 'surya_ocr',
+                            **_build_image_link_metadata(file_id=file_id, page_number=page_number),
                         }
                     )
                     langchain_docs.append(doc_metadata)

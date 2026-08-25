@@ -230,7 +230,7 @@ def main():
     print("=" * 60)
     print()
     print("Next steps:")
-    print(f"1. Refresh your frontend ({os.environ.get('FRONTEND_URL', 'http://localhost:3000')}/d)")
+    print(f"1. Refresh your frontend ({os.environ.get('FRONTEND_URL', 'http://localhost:3001')}/d)")
     print("2. Upload documents again if needed")
     print("3. Re-run indexing jobs for newly uploaded documents")
 

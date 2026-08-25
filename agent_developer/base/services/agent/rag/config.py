@@ -5,22 +5,35 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-
-def env_bool(key: str, default: bool) -> bool:
-    return os.environ.get(key, str(default)).lower() in {"1", "true", "yes", "on"}
+from dotenv import load_dotenv
 
 
-def env_int(key: str, default: int) -> int:
+def env_bool(key: str, default: bool | None = None) -> bool | None:
     value = os.environ.get(key)
-    return int(value) if value not in (None, "") else default
+    if value is None:
+        return default
+    return value.lower() in {"1", "true", "yes", "on"}
 
 
-def env_float(key: str, default: float) -> float:
+def env_int(key: str, default: int | None = None) -> int | None:
     value = os.environ.get(key)
-    return float(value) if value not in (None, "") else default
+    if value is None or value == "":
+        return default
+    return int(value)
+
+
+def env_float(key: str, default: float | None = None) -> float | None:
+    value = os.environ.get(key)
+    if value is None or value == "":
+        return default
+    return float(value)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[4]
+
+_env_path = PROJECT_ROOT / ".env"
+if _env_path.exists():
+    load_dotenv(_env_path)
 
 
 SUPPORTED_EXTENSIONS = {
@@ -34,123 +47,89 @@ SUPPORTED_EXTENSIONS = {
 
 
 # Path to the local bge-reranker-v2-m3 model (cross-encoder).
-RERANKER_MODEL_PATH = os.environ.get(
-    "RERANKER_MODEL_PATH",
-    str(PROJECT_ROOT / "models" / "bge-reranker-v2-m3"),
-)
+RERANKER_MODEL_PATH = os.environ.get("RERANKER_MODEL_PATH")
 
 
 # Master switch - set to False to fall back to the classic single-pass retrieval.
-AGENTIC_RAG_ENABLED = env_bool("AGENTIC_RAG_ENABLED", True)
+AGENTIC_RAG_ENABLED = env_bool("AGENTIC_RAG_ENABLED")
 
 
 # Retrieval passes.
-TOP_K_BROAD = env_int("AGENTIC_TOP_K_BROAD", 40)
-TOP_K_SUBQUERY = env_int("AGENTIC_TOP_K_SUBQUERY", 20)
-TOP_K_RERANK = env_int("AGENTIC_TOP_K_RERANK", 15)
+TOP_K_BROAD = env_int("AGENTIC_TOP_K_BROAD")
+TOP_K_RERANK = env_int("AGENTIC_TOP_K_RERANK")
+RETRIEVAL_K = env_int("AGENTIC_RETRIEVAL_K")
 
 
 # Confidence gating.
-CONFIDENCE_THRESHOLD_KM = env_float("AGENTIC_CONFIDENCE_THRESHOLD_KM", 0.25)
-CONFIDENCE_THRESHOLD_EN = env_float("AGENTIC_CONFIDENCE_THRESHOLD_EN", 0.30)
-MIN_KEYWORD_OVERLAP = env_float("AGENTIC_MIN_KEYWORD_OVERLAP", 0.05)
+CONFIDENCE_THRESHOLD_KM = env_float("AGENTIC_CONFIDENCE_THRESHOLD_KM")
+CONFIDENCE_THRESHOLD_EN = env_float("AGENTIC_CONFIDENCE_THRESHOLD_EN")
+
+# Hard floor below which a query is rejected outright, regardless of language.
+# Between this floor and CONFIDENCE_THRESHOLD_*, the top-1 chunk is used to ask
+# the user a clarifying follow-up question instead of confidently answering.
+CONFIDENCE_REJECT_FLOOR = env_float("AGENTIC_CONFIDENCE_REJECT_FLOOR", 0.50)
 
 
-# Planner.
-MAX_SUBQUERIES = env_int("AGENTIC_MAX_SUBQUERIES", 3)
-MAX_RETRIES = env_int("AGENTIC_MAX_RETRIES", 2)
+# Retry policy.
+MAX_RETRIES = env_int("AGENTIC_MAX_RETRIES")
 
 
-# Self-verification.
-VERIFICATION_ENABLED = env_bool("AGENTIC_VERIFICATION_ENABLED", True)
+# Query path controls.
+QUERY_VALIDATION_ENABLED = env_bool("AGENTIC_QUERY_VALIDATION_ENABLED")
+# Keep follow-up questions enabled by default for drop-in folder replacement.
+FOLLOWUP_SUGGESTIONS_ENABLED = env_bool("AGENTIC_FOLLOWUPS_ENABLED")
+FOLLOWUP_SUGGESTIONS_COUNT = max(0, env_int("AGENTIC_FOLLOWUPS_COUNT"))
 
+
+# LLM feature toggles.
+LLM_CONTENT_ENABLED = env_bool("LLM_CONTENT_ENABLED")
+# Stream generated answer tokens to the browser as they are produced (Redis bus).
+STREAM_TOKENS_ENABLED = env_bool("AGENTIC_STREAM_TOKENS_ENABLED", default=True)
 
 # Language support.
 SUPPORTED_LANGUAGES = ["km", "en", "multi"]
 
 
 # Query queue.
-QUEUE_MAX_WORKERS = env_int("AGENTIC_QUEUE_MAX_WORKERS", 4)
-QUEUE_MAX_QUEUE_SIZE = env_int("AGENTIC_QUEUE_MAX_QUEUE_SIZE", 100)
-QUEUE_TIMEOUT_SECONDS = env_int("AGENTIC_QUEUE_TIMEOUT_SECONDS", 5)
-QUEUE_DEFAULT_PRIORITY = env_int("AGENTIC_QUEUE_DEFAULT_PRIORITY", 5)
+QUEUE_MAX_WORKERS = env_int("AGENTIC_QUEUE_MAX_WORKERS")
+QUEUE_MAX_QUEUE_SIZE = env_int("AGENTIC_QUEUE_MAX_QUEUE_SIZE")
+QUEUE_TIMEOUT_SECONDS = env_int("AGENTIC_QUEUE_TIMEOUT_SECONDS")
+QUEUE_DEFAULT_PRIORITY = env_int("AGENTIC_QUEUE_DEFAULT_PRIORITY")
 
+
+# Chunking
+CHUNK_SIZE = env_int("CHUNK_SIZE")
+CHUNK_OVERLAP = env_int("CHUNK_OVERLAP")
+EMBED_BATCH_SIZE = env_int("EMBED_BATCH_SIZE")
+QDRANT_UPSERT_BATCH_SIZE = env_int("QDRANT_UPSERT_BATCH_SIZE")
 
 # Model Configuration
-LLM_MODEL_NAME = os.environ.get("LLM_MODEL_NAME", "gemma3:27b")
+LLM_MODEL_NAME = os.environ.get("LLM_MODEL_NAME")
 
 # Prompts
 
-PLANNER_PROMPT = """You are an expert retrieval planner for an enterprise RAG system.
-Your goal is to analyze the user's question and create a step-by-step retrieval plan.
+_ANSWER_PREFIX_INSTRUCTION = (
+    "If the question is specific and factual (asking for a particular value, date, name, "
+    "requirement, etc.), you MUST begin your answer with exactly one direct-answer line "
+    "in this format: **Answer:** <the specific value/date/name/requirement that answers "
+    "the question>. Then add a blank line and follow with supporting details/explanation "
+    "below it. Never skip the **Answer:** line for a factual question, even if the details "
+    "section repeats it. If the question is broad or open-ended, skip the **Answer:** line "
+    "and answer normally.\n\n"
+)
 
-Input:
-- User Question: {question}
-- Current Date: {current_date}
-
-Analysis Required:
-1. Identify the intent: "lookup", "comparison", "summarization", "policy_extraction", "multi_hop".
-2. Identify key entities and terms.
-3. Determine if the question requires multiple steps or sub-queries.
-4. Determine necessary filters (e.g., specific document types, dates).
-
-Output JSON format:
-{{
-    "intent": "string",
-    "reasoning": "string",
-    "sub_queries": ["string", "string"],  // Max 3 sub-queries. If simple lookup, just 1 (the original).
-    "filters": {{
-        "file_name": ["string"], // optional
-        "source": ["string"]     // optional
-    }}
-}}
-"""
-
-CONTENT_SYNTHESIS_PROMPT = """You are a helpful assistant. 
-Your goal is to extract the answer from the following context based on the user question.
-If the answer is not found in the context, use the context to answer as best as you can.
-DO NOT say "not found" if the context itself contains the information requested (e.g. a list, table, or content).
-
-Context:
-{context}
+SYNTHESIS_PROMPT = f"""You are a helpful assistant.
+Extract the answer from the context below based on the question.
+If the answer is not in the context, use the context to answer as best you can.
+Do NOT say "not found" if the context contains the information.
+CRITICAL: Answer in the EXACT SAME language as the context below. If the context is in English, answer in English. If the context is in Khmer, answer in Khmer. NEVER translate the context content.
+{_ANSWER_PREFIX_INSTRUCTION}Context:
+{{context}}
 
 Question:
-{question}
+{{question}}
 
 Answer:"""
 
-SYNTHESIS_PROMPT = """You are an expert enterprise assistant. Answer the user's question based ONLY on the provided context chunks.
-
-Constraints:
-1. Use ONLY the provided context. If the answer is not there, say "Information not found in indexed documents".
-2. Do NOT use external knowledge.
-3. Answer in the same language as the question ({language}).
-
-Context:
-{context}
-
-Question:
-{question}
-
-Answer:"""
-
-VERIFICATION_PROMPT = """You are a strict compliance reviewer.
-Your task is to verify the generated answer against the context and constraints.
-
-Input:
-- Question: {question}
-- Context: {context}
-- Generated Answer: {answer}
-
-Checklist:
-1. Is the answer fully supported by the context?
-2. Is the language correct ({language})?
-3. Is there any hallucination?
-
-Output JSON:
-{{
-    "valid": boolean,
-    "reason": "string",
-    "corrected_answer": "string" // Optional, if minor fixes needed. If major failure, leave null.
-}}
-"""
+# Kept as an alias for any external code still importing the old name.
+CONTENT_SYNTHESIS_PROMPT = SYNTHESIS_PROMPT

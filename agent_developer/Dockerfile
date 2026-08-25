@@ -1,7 +1,4 @@
-# --- CPU build (current dev machine) ---
-FROM ubuntu:22.04
-# --- Uncomment below and comment above when deploying to RTX 5090 GPU server ---
-# FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
+FROM nvidia/cuda:13.1.0-devel-ubuntu22.04
 
 # Install Python and pip
 RUN apt-get update && apt-get install -y \
@@ -25,9 +22,6 @@ ENV PYTHONPATH=/usr/src/app:$PYTHONPATH
 ENV HF_HOME=/usr/src/app/models
 ENV LANG C.UTF-8
 ENV LC_ALL C.UTF-8
-# GPU env vars — only effective when using the CUDA base image
-# ENV NVIDIA_VISIBLE_DEVICES=all
-# ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 # -------------------------
 # Install system dependencies
@@ -56,10 +50,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # -------------------------
 RUN pip install --upgrade pip
 COPY ./requirements.txt .
-# Install PyTorch — CPU build for current dev machine
-RUN pip install torch==2.6.0 torchvision==0.21.0
-# --- Uncomment below and comment above when deploying to RTX 5090 GPU server ---
-# RUN pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu126
+RUN pip install torch==2.5.1 torchvision==0.20.1
 RUN pip install --no-cache-dir --index-url https://pypi.org/simple/ -r requirements.txt
 
 # -------------------------
@@ -70,7 +61,7 @@ RUN mkdir -p /usr/src/app/staticfiles /usr/src/app/mediafiles /tmp/django_upload
 # -------------------------
 # Expose port
 # -------------------------
-EXPOSE 8000
+EXPOSE 8001
 
 # -------------------------
 # Copy entrypoint script
@@ -78,6 +69,15 @@ EXPOSE 8000
 COPY ./entrypoint.sh .
 RUN sed -i 's/\r$//g' /usr/src/app/entrypoint.sh
 RUN chmod +x /usr/src/app/entrypoint.sh
+
+# -------------------------
+# Application source
+# -------------------------
+# Bind-mounted over in local dev (docker-compose.yml); this makes the image
+# self-contained so it can also run standalone from a registry (see
+# docker-compose.deploy.yml). app/models and certs are excluded via
+# .dockerignore and supplied as volumes at runtime in both cases.
+COPY . .
 
 # -------------------------
 # Set entrypoint

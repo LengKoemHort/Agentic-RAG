@@ -137,7 +137,7 @@ def main():
     print("=" * 60)
     print()
     print("Next steps:")
-    print("1. Refresh your frontend (http://localhost:3000/c)")
+    print("1. Refresh your frontend (http://localhost:3001/c)")
     print("2. Start new conversations with the chatbot")
     print("3. All users will see an empty chat history")
 

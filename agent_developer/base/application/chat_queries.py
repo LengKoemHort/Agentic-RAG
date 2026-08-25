@@ -1,10 +1,13 @@
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from django.utils import timezone
 
 from chat.models import ChatInput, ChatMessage, ChatSession
+
+logger = logging.getLogger("chat")
 
 
 def serialize_bot_response(bot_response: Any) -> str:
@@ -82,7 +85,7 @@ class QueryExecutionResult:
 class AnswerUserQueryHandler:
     """Shared orchestration for synchronous and streaming query execution."""
 
-    def __init__(self, answer_fn: Callable[..., Any]):
+    def __init__(self, answer_fn: Optional[Callable[..., Any]] = None):
         self.answer_fn = answer_fn
 
     def execute(
@@ -112,6 +115,9 @@ class AnswerUserQueryHandler:
             voice_file=voice_file if input_type == "voice" else None,
         )
 
+        if self.answer_fn is None:
+            raise ValueError("answer_fn is required for execute()")
+
         bot_response = self.answer_fn(
             question=question,
             file_type=file_type,
@@ -120,6 +126,70 @@ class AnswerUserQueryHandler:
             doc_id=doc_id,
         )
 
+        return self._persist(
+            user=user,
+            question=question,
+            session=session,
+            chat_input=chat_input,
+            bot_response=bot_response,
+            created_session=created_session,
+        )
+
+    def persist_result(
+        self,
+        *,
+        user,
+        question: str,
+        session_id: Optional[str] = None,
+        input_type: str = "text",
+        voice_file=None,
+        missing_session_policy: str = "create",
+        bot_response: Any,
+    ) -> QueryExecutionResult:
+        """Persist a bot response that was already produced elsewhere
+        (e.g. streamed back from the RAG worker via the Redis stream bus),
+        without re-running the answer function.
+        """
+        session, created_session = self._resolve_session(
+            user=user,
+            question=question,
+            session_id=session_id,
+            missing_session_policy=missing_session_policy,
+        )
+
+        chat_input = ChatInput.objects.create(
+            user=user,
+            input_type=input_type,
+            content=question,
+            voice_file=voice_file if input_type == "voice" else None,
+        )
+
+        return self._persist(
+            user=user,
+            question=question,
+            session=session,
+            chat_input=chat_input,
+            bot_response=bot_response,
+            created_session=created_session,
+        )
+
+    def _persist(
+        self,
+        *,
+        user,
+        question: str,
+        session: ChatSession,
+        chat_input: ChatInput,
+        bot_response: Any,
+        created_session: bool,
+    ) -> QueryExecutionResult:
+        raw_suggestions = (
+            bot_response.get("suggestions", []) if isinstance(bot_response, dict) else []
+        )
+        logger.info(
+            f"[chat_queries] Saving message — suggestions count={len(raw_suggestions)}, "
+            f"values={raw_suggestions}"
+        )
         message = ChatMessage.objects.create(
             session=session,
             question=question,
@@ -127,9 +197,7 @@ class AnswerUserQueryHandler:
             document_references=bot_response.get("document_references", [])
             if isinstance(bot_response, dict)
             else [],
-            suggestions=bot_response.get("suggestions", [])
-            if isinstance(bot_response, dict)
-            else [],
+            suggestions=raw_suggestions,
         )
 
         chat_input.message = message

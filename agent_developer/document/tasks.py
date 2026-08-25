@@ -3,7 +3,7 @@ import os
 from celery import shared_task
 from django.conf import settings
 from django.utils import timezone
-
+from base.services.embedding_lock import acquire_embedding_lock
 from document.models import Document
 from document.utils import (
     activate_document_from_rag,
@@ -13,6 +13,32 @@ from document.utils import (
 )
 import logging
 logger = logging.getLogger(__name__)
+
+
+def _mark_job_failed(job, message: str) -> None:
+    from document.models import DocumentIndexingJob
+
+    job.status = DocumentIndexingJob.STATUS_FAILED
+    job.stage = DocumentIndexingJob.STAGE_FAILED
+    job.error_message = message
+    job.finished_at = timezone.now()
+    job.save(
+        update_fields=["status", "stage", "error_message", "finished_at", "updated_at"]
+    )
+
+
+def _is_latest_running_job(job) -> bool:
+    from document.models import DocumentIndexingJob
+
+    newer_active_exists = DocumentIndexingJob.objects.filter(
+        document=job.document,
+        created_at__gt=job.created_at,
+        status__in=[
+            DocumentIndexingJob.STATUS_QUEUED,
+            DocumentIndexingJob.STATUS_RUNNING,
+        ],
+    ).exists()
+    return not newer_active_exists
 
 
 def _run_vector_processing(full_path: str, document_id: str, document_name: str, doc_type_name: str, doc_type_id: str):
@@ -139,19 +165,44 @@ def extract_document_indexing_job(job_id: str):
         raise
 
 
-@shared_task
-def index_document_indexing_job(job_id: str):
+@shared_task(bind=True, max_retries=None)
+def index_document_indexing_job(self, job_id: str):
     from document.models import DocumentIndexingJob
 
     job = DocumentIndexingJob.objects.select_related("document", "document__type").get(id=job_id)
     document = job.document
 
-    job.status = DocumentIndexingJob.STATUS_RUNNING
-    job.stage = DocumentIndexingJob.STAGE_INDEXING
-    job.error_message = ""
-    job.save(update_fields=["status", "stage", "error_message", "updated_at"])
+    if not _is_latest_running_job(job):
+        _mark_job_failed(
+            job,
+            "Skipped stale indexing job because a newer job exists for this document.",
+        )
+        logger.info(
+            "Skipping stale indexing job %s for document %s; newer job is already queued/running.",
+            job.id,
+            document.id,
+        )
+        return
+
+    # Serialize the GPU embedding step so a batch of uploads embeds one
+    # document at a time instead of all at once. Losing the race requeues
+    # the job (countdown) rather than blocking a celery-rag worker thread,
+    # so it doesn't starve concurrent chat RAG queries on the same worker.
+    lock = acquire_embedding_lock()
+    if not lock.acquire(blocking=False):
+        logger.info(
+            "Embedding slot busy, requeueing indexing job %s for document %s.",
+            job.id,
+            document.id,
+        )
+        raise self.retry(countdown=10)
 
     try:
+        job.status = DocumentIndexingJob.STATUS_RUNNING
+        job.stage = DocumentIndexingJob.STAGE_INDEXING
+        job.error_message = ""
+        job.save(update_fields=["status", "stage", "error_message", "updated_at"])
+
         job.stage = DocumentIndexingJob.STAGE_DEACTIVATING_PREVIOUS_VERSIONS
         job.save(update_fields=["stage", "updated_at"])
         _deactivate_superseded_family_vectors(document)
@@ -166,14 +217,13 @@ def index_document_indexing_job(job_id: str):
         )
         finalize_document_indexing_job.delay(job_id)
     except Exception as exc:
-        job.status = DocumentIndexingJob.STATUS_FAILED
-        job.stage = DocumentIndexingJob.STAGE_FAILED
-        job.error_message = str(exc)
-        job.finished_at = timezone.now()
-        job.save(
-            update_fields=["status", "stage", "error_message", "finished_at", "updated_at"]
-        )
+        _mark_job_failed(job, str(exc))
         raise
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            logger.warning("Failed to release embedding lock for job %s", job_id, exc_info=True)
 
 
 @shared_task
@@ -193,12 +243,26 @@ def finalize_document_indexing_job(job_id: str):
 @shared_task
 def process_unprocessed_documents():
     from base.application.document_indexing import create_document_indexing_job
+    from document.models import DocumentIndexingJob
 
     logger.info("Starting batch process for unprocessed documents.")
     print("Starting batch process for unprocessed documents.")
     unprocessed_docs = Document.objects.filter(is_vector_processed=False)
     for doc in unprocessed_docs:
         try:
+            has_active_job = DocumentIndexingJob.objects.filter(
+                document=doc,
+                status__in=[
+                    DocumentIndexingJob.STATUS_QUEUED,
+                    DocumentIndexingJob.STATUS_RUNNING,
+                ],
+            ).exists()
+            if has_active_job:
+                logger.info(
+                    "Skipping document %s in periodic indexing; queued/running job already exists.",
+                    doc.id,
+                )
+                continue
             job = create_document_indexing_job(doc)
             extract_document_indexing_job.delay(str(job.id))
             logger.info(f"Triggered processing for document ID: {doc.id}")
@@ -277,6 +341,8 @@ def activate_document(document_id: str):
 @shared_task
 def cleanup_deleted_document_artifacts(document_id: str, file_path: str = "", doc_type_name: str = "unknown"):
     """Remove document artifacts after the DB row has already been deleted."""
+    from document.utils import cleanup_document_artifacts as _cleanup_artifacts
+
     logger.info(
         "Cleaning up deleted document artifacts for document ID: %s, file_path: %s, type: %s",
         document_id,
@@ -292,6 +358,9 @@ def cleanup_deleted_document_artifacts(document_id: str, file_path: str = "", do
                 logger.info("Deleted document file from disk: %s", full_path)
     except Exception as exc:
         logger.warning("Failed to delete file for document %s: %s", document_id, exc)
+
+    # Clean up derived artifacts (view PDF, preview pages, extracted images)
+    _cleanup_artifacts(document_id=document_id, file_path=file_path)
 
     try:
         rag_result = delete_file_from_rag(document_id, doc_type_name)

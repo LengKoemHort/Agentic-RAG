@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import logging
-
-from django.conf import settings
 from django.contrib.auth.models import Group
 from django.utils import timezone
 
@@ -82,13 +80,8 @@ def resolve_mapped_roles(group_names: list[str]) -> list[str]:
 
 
 def fallback_roles_from_settings(group_names: list[str]) -> list[str]:
-    """Preserve the legacy admin/user fallback until explicit mappings are added."""
+    """Default unmapped LDAP users to the standard User role."""
 
-    admin_group_name = getattr(settings, "AUTH_LDAP_ADMIN_GROUP_NAME", "admin").lower()
-    is_admin = any(group.lower() == admin_group_name for group in group_names)
-
-    if is_admin:
-        return [LDAPGroupRoleMapping.ROLE_ADMIN]
     return [LDAPGroupRoleMapping.ROLE_USER]
 
 

@@ -9,7 +9,7 @@ from .serializers import (
     DepartmentUpdateSerializer,
     DepartmentListSerializer
 )
-from base.utils import success_response, error_response, handle_exception
+from base.utils import success_response, error_response, handle_exception, require_superadmin
 import logging
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,11 @@ def list_departments(request):
 @api_view(['POST'])
 @handle_exception
 def create_department(request):
-    """Create a new department using serializer"""
+    """Create a new department using serializer. SuperAdmin only."""
+    permission_error = require_superadmin(request)
+    if permission_error:
+        return permission_error
+
     serializer = DepartmentCreateSerializer(data=request.data)
     if not serializer.is_valid():
         return error_response("Invalid data provided", serializer.errors, status.HTTP_400_BAD_REQUEST)
@@ -45,7 +49,11 @@ def get_department(request, dept_id):
 @api_view(['PUT'])
 @handle_exception
 def update_department(request, dept_id):
-    """Update a department using serializer"""
+    """Update a department using serializer. SuperAdmin only."""
+    permission_error = require_superadmin(request)
+    if permission_error:
+        return permission_error
+
     department = get_object_or_404(Department, id=dept_id)
     serializer = DepartmentUpdateSerializer(department, data=request.data, partial=True)
     if not serializer.is_valid():
@@ -58,8 +66,17 @@ def update_department(request, dept_id):
 @api_view(['DELETE'])
 @handle_exception
 def delete_department(request, dept_id):
-    """Delete a department"""
+    """Delete a department. SuperAdmin only; blocked while documents still reference it."""
+    permission_error = require_superadmin(request)
+    if permission_error:
+        return permission_error
+
     department = get_object_or_404(Department, id=dept_id)
+
+    doc_count = department.document_set.filter(is_active=True).count()
+    if doc_count > 0:
+        return error_response(f"Cannot delete. {doc_count} documents use this department.", status_code=status.HTTP_400_BAD_REQUEST)
+
     department.delete()
     return success_response("Department deleted successfully")
 

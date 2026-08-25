@@ -5,6 +5,9 @@ class DocumentConfig(AppConfig):
     default_auto_field = "django.db.models.BigAutoField"
     name = "document"
 
+    def ready(self):
+        from . import signals
+
 
 
 

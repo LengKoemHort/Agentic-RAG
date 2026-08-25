@@ -1,5 +1,6 @@
 from django.db import models
 from django.conf import settings
+from django.urls import reverse
 from docs_type.models import DocumentType
 from department.models import Department
 import uuid
@@ -13,7 +14,7 @@ logger = logging.getLogger(__name__)
 class Document(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
 
-    title = models.CharField(max_length=1000)
+    title = models.TextField()
     description = models.TextField(blank=True)
     effective_date = models.DateField(null=True, blank=True, default=None)
     expiry_date = models.DateField(null=True, blank=True)
@@ -65,7 +66,7 @@ class Document(models.Model):
     @property
     def file_url(self):
         """Get the URL to access the file."""
-        return f"{settings.MEDIA_URL}{self.file_path}" if self.file_path else None
+        return reverse("document:download_document", args=[self.id]) if self.file_path else None
 
     @property
     def full_file_path(self):
@@ -75,12 +76,7 @@ class Document(models.Model):
     @property
     def pdf_view_url(self):
         """Get the URL to access the PDF version for viewing."""
-        pdf_path = get_pdf_version_path(self)
-        if pdf_path and os.path.exists(pdf_path):
-            # Convert the file system path to URL path
-            relative_path = os.path.relpath(pdf_path, settings.MEDIA_ROOT)
-            return f"{settings.MEDIA_URL}{relative_path}"
-        return None
+        return reverse("document:view_document_pdf", args=[self.id]) if self.file_path else None
 
     @property
     def pdf_view_path(self):
@@ -169,23 +165,15 @@ class Document(models.Model):
         )
     
     def delete(self, *args, **kwargs):
-        """Delete file from disk and RAG system when document is deleted."""
-        # Delete from RAG system first
-        try:
-            file_type_name = self.type.name if self.type else "unknown"
-            delete_file_from_rag(file_id=str(self.id), file_type=file_type_name)
-            logger.info(f"Successfully deleted RAG data for document ID: {self.id}")
-        except Exception as e:
-            logger.error(f"Error deleting RAG data for document ID: {self.id}: {e}")
+        """Permanently delete the DB record immediately, then queue async cleanup."""
+        doc_id = str(self.id)
+        file_path = self.file_path or ""
+        doc_type = self.type.name if self.type else "unknown"
 
-        # Then delete file from disk
-        if self.full_file_path and os.path.exists(self.full_file_path):
-            try:
-                os.remove(self.full_file_path)
-            except OSError as e:
-                logger.error(f"Error deleting file from disk for document ID: {self.id}: {e}")
-        
         super().delete(*args, **kwargs)
+
+        from document.tasks import cleanup_deleted_document_artifacts
+        cleanup_deleted_document_artifacts.delay(doc_id, file_path, doc_type)
 
 
 class DocumentIndexingJob(models.Model):

@@ -1,14 +1,25 @@
-from .views import download_file, ldap_health_check, qdrant_health_check, get_signed_download_url, protected_media
+from .views import (
+    download_file,
+    ldap_health_check,
+    qdrant_health_check,
+    reranker_health_check,
+    get_signed_download_url,
+    protected_media,
+    docx_extracted_media,
+)
 from django.contrib import admin
 from django.urls import path, include
+from django.views.generic import RedirectView
 import user.views as user_views
 from django.conf.urls.static import static
 from django.conf import settings
 from django.http import HttpResponse
+from chat.views import submit_feedback
 
 BASE_PREFIX = 'api/'
 
 urlpatterns = [
+    path('admin', RedirectView.as_view(pattern_name='admin:index', permanent=True)),
     path('admin/', admin.site.urls),
 
     # REGISTER URL HERE
@@ -20,8 +31,10 @@ urlpatterns = [
 
         # USER AUTHENTICATION
         path('whoami/', user_views.WhoAmIView.as_view(), name='whoami'),
-        path('refresh/', user_views.TokenRefreshView.as_view(), name='token_refresh'),
-        path('login/', user_views.LdapOrBackendLoginView.as_view(), name='login'),
+        path('refresh', user_views.TokenRefreshView.as_view(), name='token_refresh'),
+        path('refresh/', user_views.TokenRefreshView.as_view(), name='token_refresh_slash'),
+        path('login', user_views.LdapOrBackendLoginView.as_view(), name='login'),
+        path('login/', user_views.LdapOrBackendLoginView.as_view(), name='login_slash'),
         path('logout/', user_views.logout, name='logout'),
 
         # USER PROFILE
@@ -31,15 +44,21 @@ urlpatterns = [
         # HEALTHCHECK
         path('ldap/health/', ldap_health_check, name='ldap_health_check'),
         path('qdrant/health/', qdrant_health_check, name='qdrant_health_check'),
+        path('reranker/health/', reranker_health_check, name='reranker_health_check'),
         path('get-signed-download-url/', get_signed_download_url, name='get_signed_download_url'),
     ])),
     # Add download URL pattern
     path('download/', download_file, name='download_file'),
+    path('feedback/', submit_feedback, name='submit_feedback_root'),
+    path('media/protected/<path:path>', protected_media, name='protected_media'),
+    path('media/<path:path>', protected_media, name='media_file'),
+    path('docx_extracted_images/<path:path>', docx_extracted_media, name='docx_extracted_image_file'),
     # Add root URL pattern to handle requests to /
     path('', lambda request: HttpResponse("AMK Agent API is running", content_type="text/plain"), name='root'),
     
     # Health check endpoint for Docker
     path('health/', lambda request: HttpResponse("OK", content_type="text/plain"), name='health_check'),
+
 ]
 
 # Serve media files in development with CORS headers

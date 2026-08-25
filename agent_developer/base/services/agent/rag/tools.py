@@ -9,12 +9,6 @@ Strictly defined tools consumed by the retriever and agent:
   rerank(query, hits)
     → Re-score chunks with RRF score + keyword overlap, sort descending.
 
-  get_chunk(chunk_id, collection_name)
-    → Fetch one specific chunk by its chunk_id.
-
-  summarize_table(chunk, question)
-    → Extract a markdown table from page_content and answer with LLM.
-
   confidence_score(query, retrieved_chunks)
     → Compute a 0–1 confidence score for the retrieval quality.
 """
@@ -22,12 +16,10 @@ Strictly defined tools consumed by the retriever and agent:
 from __future__ import annotations
 
 import logging
+import os
 import re
 import warnings
 from typing import Dict, List, Optional
-
-import torch
-from langchain_core.messages import HumanMessage
 
 try:
     from FlagEmbedding import FlagReranker as _FlagReranker
@@ -98,30 +90,43 @@ class RAGTools:
                 if _GLOBAL_RERANKER is not None:
                     return _GLOBAL_RERANKER
                 
+                # FlagReranker auto-selects device (CUDA → MPS → CPU); overrides use_fp16=False on CPU
+                # RERANKER_DEVICE env forces the device: auto | cuda | cpu
+                device = (os.environ.get("RERANKER_DEVICE") or "auto").strip().lower()
+                if device not in ("auto", "cuda", "cpu"):
+                    logger.warning(f"[Tools] Unknown RERANKER_DEVICE='{device}' — using 'auto'")
+                    device = "auto"
+                if device == "cuda":
+                    try:
+                        import torch
+                        if not torch.cuda.is_available():
+                            logger.warning("[Tools] RERANKER_DEVICE=cuda but CUDA is not visible — using 'auto'")
+                            device = "auto"
+                    except ImportError:
+                        device = "auto"
+                reranker = None
                 try:
-                    cuda_available = torch.cuda.is_available()
-                    use_fp16 = cuda_available  # FP16 on GPU, FP32 on CPU
-                    device_label = "CUDA (FP16)" if cuda_available else "CPU (FP32)"
-                    logger.info(f"[Tools] Loading bge-reranker-v2-m3 on {device_label} (Singleton Init).")
-                    
                     with warnings.catch_warnings():
                         warnings.filterwarnings("ignore", message=".*incorrect regex pattern.*")
                         warnings.filterwarnings("ignore", message=".*fix_mistral_regex.*")
                         warnings.filterwarnings("ignore", message=".*tokenizer you are loading.*")
-                        reranker = _FlagReranker(RERANKER_MODEL_PATH, use_fp16=use_fp16)
-                    
-                    _GLOBAL_RERANKER = reranker
+                        if device == "auto":
+                            reranker = _FlagReranker(RERANKER_MODEL_PATH, use_fp16=True)
+                        else:
+                            reranker = _FlagReranker(RERANKER_MODEL_PATH, use_fp16=(device == "cuda"), device=device)
                     logger.info(
                         f"[Tools] bge-reranker-v2-m3 loaded from {RERANKER_MODEL_PATH} "
-                        f"(fp16={use_fp16}, cuda={cuda_available})"
+                        f"(device={reranker.device}, requested={device})"
                     )
-                    return _GLOBAL_RERANKER
                 except Exception as exc:
                     logger.warning(
                         f"[Tools] Could not load bge-reranker-v2-m3 ({exc}). "
                         "Falling back to heuristic reranking."
                     )
                     return None
+
+                _GLOBAL_RERANKER = reranker
+                return _GLOBAL_RERANKER
         return None
 
     # ── Tool 1: hybrid_search ────────────────────────────────────────────────
@@ -228,17 +233,28 @@ class RAGTools:
             logger.warning(f"[Tools] Cross-encoder rerank failed ({exc}), using heuristic fallback.")
             return self._rerank_heuristic(query, hits)
 
+    @staticmethod
+    def _tokenize(text: str) -> set:
+        return set(re.sub(r"\s+", " ", (text or "").lower()).split())
+
+    @classmethod
+    def _token_overlap(cls, query_tokens: set, text: str) -> float:
+        """Fraction of ``query_tokens`` found in ``text``, capped at 1.0."""
+        if not query_tokens:
+            return 0.0
+        text_tokens = cls._tokenize(text)
+        return min(len(query_tokens & text_tokens) / (len(query_tokens) + 1e-9), 1.0)
+
     def _rerank_heuristic(self, query: str, hits: List[dict]) -> List[dict]:
         """Lightweight heuristic reranking: 0.70×RRF_norm + 0.30×keyword_overlap."""
-        query_tokens = set(re.sub(r"\s+", " ", query.lower()).split())
+        query_tokens = self._tokenize(query)
         max_score = max((c.get("score") or 0) for c in hits) or 1.0
 
         scored: List[dict] = []
         for chunk in hits:
             rrf_norm = (chunk.get("score") or 0) / max_score
-            text = (chunk.get("page_content") or chunk.get("content") or "").lower()
-            text_tokens = set(re.sub(r"\s+", " ", text).split())
-            overlap = min(len(query_tokens & text_tokens) / (len(query_tokens) + 1e-9), 1.0)
+            text = chunk.get("page_content") or chunk.get("content") or ""
+            overlap = self._token_overlap(query_tokens, text)
             final = round(0.70 * rrf_norm + 0.30 * overlap, 6)
             scored.append({**chunk, "_rerank_score": final})
 
@@ -250,98 +266,7 @@ class RAGTools:
             )
         return scored
 
-    # ── Tool 3: get_chunk ─────────────────────────────────────────────────────
-
-    def get_chunk(self, chunk_id: str, collection_name: str) -> Optional[dict]:
-        """
-        Retrieve a specific chunk by its ``chunk_id`` field from Qdrant.
-
-        Args:
-            chunk_id:        The UUID stored in the ``chunk_id`` payload field.
-            collection_name: Collection to search.
-
-        Returns:
-            A chunk dict, or None if not found.
-        """
-        try:
-            from qdrant_client.http import models as qmodels
-
-            scroll_result = self.vs.client.scroll(
-                collection_name=collection_name,
-                scroll_filter=qmodels.Filter(
-                    must=[
-                        qmodels.FieldCondition(
-                            key="chunk_id",
-                            match=qmodels.MatchValue(value=chunk_id),
-                        )
-                    ]
-                ),
-                limit=1,
-                with_payload=True,
-            )
-            if scroll_result[0]:
-                return self._point_to_chunk(scroll_result[0][0], collection_name)
-            logger.warning(f"[Tools] get_chunk: chunk_id={chunk_id} not found in {collection_name}")
-            return None
-
-        except Exception as exc:
-            logger.error(f"[Tools] get_chunk error: {exc}")
-            return None
-
-    # ── Tool 4: summarize_table ───────────────────────────────────────────────
-
-    def summarize_table(self, chunk: dict, question: str) -> str:
-        """
-        Parse a markdown table embedded in ``chunk['page_content']`` and
-        answer *question* using the LLM, restricted to that table only.
-
-        The system stores table content as plain-text markdown inside
-        ``page_content`` (``has_table=True`` chunks).  There is no separate
-        ``table_json`` field — this tool extracts lines containing ``|``.
-
-        Args:
-            chunk:    A chunk dict (must have ``has_table=True`` for best results).
-            question: The user's question about the table.
-
-        Returns:
-            LLM answer string, or the raw table text as fallback.
-        """
-        try:
-            text = chunk.get("page_content") or chunk.get("content") or ""
-
-            table_lines = [line for line in text.splitlines() if "|" in line]
-            if not table_lines:
-                logger.info("[Tools] summarize_table: no table lines found, returning raw text")
-                return text
-
-            table_text = "\n".join(table_lines)
-            logger.info(
-                f"[Tools] summarize_table: {len(table_lines)} table lines, "
-                f"question='{question[:60]}'"
-            )
-
-            prompt = (
-                "You are a data extraction assistant. "
-                "Answer the question using ONLY the table below.\n\n"
-                "Rules:\n"
-                "  1. Use only information present in the table.\n"
-                "  2. If the answer is not in the table, say so.\n"
-                "  3. Be concise and direct.\n"
-                "  4. Preserve numbers, names, and dates exactly as they appear.\n\n"
-                f"Table:\n{table_text}\n\n"
-                f"Question: {question}\n\n"
-                "Answer:"
-            )
-
-            msg = self.llm.invoke([HumanMessage(content=prompt)])
-            result = (msg.content or "").strip()
-            return result if result else table_text
-
-        except Exception as exc:
-            logger.error(f"[Tools] summarize_table error: {exc}")
-            return chunk.get("page_content") or ""
-
-    # ── Tool 5: confidence_score ─────────────────────────────────────────────
+    # ── Tool 3: confidence_score ─────────────────────────────────────────────
 
     def confidence_score(self, query: str, retrieved_chunks: List[dict]) -> float:
         """
@@ -367,31 +292,43 @@ class RAGTools:
         max_s = max(scores)
         avg_s = sum(scores) / len(scores)
 
-        query_tokens = set(re.sub(r"\s+", " ", query.lower()).split())
+        query_tokens = self._tokenize(query)
         top_text = (
             retrieved_chunks[0].get("page_content")
             or retrieved_chunks[0].get("content")
             or ""
-        ).lower()
-        top_tokens = set(re.sub(r"\s+", " ", top_text).split())
-
-        overlap = len(query_tokens & top_tokens) / (len(query_tokens) + 1e-9) if query_tokens else 0.0
-        overlap = min(overlap, 1.0)
+        )
+        overlap = self._token_overlap(query_tokens, top_text)
 
         # Soft-normalise RRF scores: >0.05 → 1.0, 0 → 0.0
         rrf_max_norm = min(max_s / 0.05, 1.0)
         rrf_avg_norm = min(avg_s / 0.02, 1.0)
 
-        confidence = (
-            0.50 * rrf_max_norm
-            + 0.30 * overlap
-            + 0.20 * rrf_avg_norm
-        )
+        # The reranked (cross-encoder or heuristic) score is the most reliable
+        # relevance signal — RRF/keyword overlap alone can look confident on
+        # generic shared words even when the top chunk is actually unrelated.
+        rerank_scores = [c["_rerank_score"] for c in retrieved_chunks if c.get("_rerank_score") is not None]
+        rerank_max = max(rerank_scores) if rerank_scores else None
+
+        if rerank_max is not None:
+            confidence = (
+                0.40 * rerank_max
+                + 0.25 * rrf_max_norm
+                + 0.20 * overlap
+                + 0.15 * rrf_avg_norm
+            )
+        else:
+            confidence = (
+                0.50 * rrf_max_norm
+                + 0.30 * overlap
+                + 0.20 * rrf_avg_norm
+            )
         confidence = round(min(max(confidence, 0.0), 1.0), 4)
 
         logger.info(
             f"[Tools] confidence_score: max_rrf={max_s:.5f} avg_rrf={avg_s:.5f} "
-            f"overlap={overlap:.2f} → confidence={confidence:.4f}"
+            f"overlap={overlap:.2f} rerank_max={rerank_max if rerank_max is not None else 'n/a'} "
+            f"→ confidence={confidence:.4f}"
         )
         return confidence
 
@@ -457,6 +394,7 @@ class RAGTools:
             # content:      clean body only
             "page_content": payload.get("page_content") or payload.get("content", ""),
             "content": payload.get("content") or payload.get("page_content", ""),
+            "html": payload.get("html", ""),
 
             # ── metadata ─────────────────────────────────────────────────────
             "file_name": payload.get("file_name", "Document"),

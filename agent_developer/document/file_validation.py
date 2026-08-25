@@ -3,28 +3,9 @@ File Upload Configuration and Validation
 Defines allowed file formats and validation logic for document uploads
 """
 
-# Allowed file extensions for upload (matches multi_format_loader.SUPPORTED_FORMATS)
+# Allowed file extensions for upload
 ALLOWED_FILE_EXTENSIONS = {
-    # Document Formats
-    '.pdf',
-    '.docx',  # Only .docx supported (mammoth for .doc removed)
-
-    # Presentation Formats
-    '.ppt', '.pptx',
-
-    # Spreadsheet Formats
-    '.xls', '.xlsx',
-
-    # Data Formats
-    '.csv', '.tsv',
-
-    # Text Formats
-    '.txt', '.md',  # RTF removed (striprtf dependency removed)
-
-    # Image Formats
-    '.jpg', '.jpeg', '.png', '.gif',
-    '.webp', '.bmp', '.tiff', '.tif',
-    '.svg', '.heic', '.heif',
+    '.docx',
 }
 
 # Maximum file size (in bytes)
@@ -32,20 +13,12 @@ MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB
 
 # File categories for better organization (matches ALLOWED_FILE_EXTENSIONS)
 FILE_CATEGORIES = {
-    'document': ['.pdf', '.docx', '.txt', '.md'],  # Removed .doc, .rtf, .odt
-    'presentation': ['.ppt', '.pptx'],
-    'spreadsheet': ['.xls', '.xlsx', '.csv', '.tsv'],
-    'image': ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.tif', '.svg', '.heic', '.heif'],
-    # Removed 'ebook' category (.epub removed)
+    'document': ['.docx'],
 }
 
 # Friendly names for error messages
 CATEGORY_NAMES = {
     'document': 'Document',
-    'presentation': 'Presentation',
-    'spreadsheet': 'Spreadsheet',
-    'image': 'Image',
-    # Removed 'ebook' (epub support removed)
 }
 
 
@@ -126,7 +99,7 @@ def validate_uploaded_file(file) -> tuple[bool, str]:
     
     # Validate extension
     if not is_allowed_file(file.name):
-        return False, f"File type not allowed. Allowed types: PDF, DOCX, PPT, PPTX, XLS, XLSX, CSV, TSV, TXT, MD, and images (JPG, PNG, GIF, WEBP, BMP, TIFF, SVG, HEIC, HEIF)"
+        return False, "File type not allowed. Allowed type: DOCX"
     
     # Validate size
     is_valid_size, size_error = validate_file_size(file.size)

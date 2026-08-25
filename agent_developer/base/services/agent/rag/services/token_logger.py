@@ -17,10 +17,10 @@ class TokenLogger:
         os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
     def current_log_file_path(self):
-        """ Return the CSV path for today's date."""
+        """ Return the CSV path for today's date, in the configured log directory."""
         date_str = datetime.now().strftime("%d-%m-%Y")
-        file_path = f"logdata/token-usage-{date_str}.csv"
-        return file_path
+        directory = os.path.dirname(self.log_file_path) or "logdata"
+        return os.path.join(directory, f"token-usage-{date_str}.csv")
     
 
     def start_query_session(self, query_id: str = None, question: str = None, meta_data: Dict = None):
@@ -36,57 +36,6 @@ class TokenLogger:
             'meta_data': meta_data or {}
         }
         return query_id
-
-    def log_token_usage(self, model, operation, usage_metadata: Dict, meta_json=None, query_id: str = None):
-        """"Log token usage from LLM response by operation type"""
-        try:
-
-            input_tokens = usage_metadata.get('input_tokens', 0)
-            output_tokens = usage_metadata.get('output_tokens', 0)
-            total_tokens = usage_metadata.get('total_tokens', input_tokens + output_tokens)
-            
-            # If part of a query session, accumulate tokens there
-            if query_id and query_id in self.query_sessions:
-                session = self.query_sessions[query_id]
-
-                if operation not in session['operation_totals']:
-                    session['operation_totals'][operation] = {
-                        'model': model,
-                        'operation': operation,
-                        'input_tokens': 0,
-                        'output_tokens': 0,
-                        'total_tokens': 0,
-                        'call_count': 0,
-                        'meta_data': []
-                    }
-                
-                session['operation_totals'][operation]['input_tokens'] += input_tokens
-                session['operation_totals'][operation]['output_tokens'] += output_tokens
-                session['operation_totals'][operation]['total_tokens'] += total_tokens
-                session['operation_totals'][operation]['call_count'] += 1
-
-                if meta_json:
-                    session['operation_totals'][operation]['meta_data'].append(meta_json)
-            
-            else:
-                # Individual log
-                log_entry = {
-                    'timestamp': datetime.now().isoformat(),
-                    'model': model,
-                    'operation': operation,
-                    'input_tokens': input_tokens,
-                    'output_tokens': output_tokens,
-                    'total_tokens': total_tokens,
-                    'meta_json': json.dumps(meta_json if meta_json else None),
-                    'query_id': query_id,
-                    'call_count': 1
-                }
-                self.logs.append(log_entry)
-                self.save_to_csv()
-
-        except Exception as e:
-            print(f"Log Error")
-
 
     def finish_query_session(self, query_id:str):
         """"Finish a query session and log each operation's the aggregated total"""

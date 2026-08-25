@@ -2,7 +2,7 @@ from django.shortcuts import get_object_or_404
 from rest_framework.decorators import api_view
 from rest_framework import status
 from .models import DocumentType
-from base.utils import success_response, error_response, handle_exception
+from base.utils import success_response, error_response, handle_exception, require_superadmin
 import logging
 
 logger = logging.getLogger(__name__)
@@ -18,7 +18,11 @@ def list_document_types(request):
 @api_view(['POST'])
 @handle_exception
 def create_document_type(request):
-    """Create new document type (memo, policy, contract, etc.)."""
+    """Create new document type (memo, policy, contract, etc.). SuperAdmin only."""
+    permission_error = require_superadmin(request)
+    if permission_error:
+        return permission_error
+
     name = request.data.get('name', '').strip()
     
     if not name:
@@ -34,7 +38,11 @@ def create_document_type(request):
 @api_view(['PUT'])
 @handle_exception
 def update_document_type(request, type_id):
-    """Update document type name."""
+    """Update document type name. SuperAdmin only."""
+    permission_error = require_superadmin(request)
+    if permission_error:
+        return permission_error
+
     doc_type = get_object_or_404(DocumentType, id=type_id)
     name = request.data.get('name', '').strip()
     
@@ -53,11 +61,16 @@ def update_document_type(request, type_id):
 @api_view(['DELETE'])
 @handle_exception
 def delete_document_type(request, type_id):
-    """Delete document type (only if no documents)."""
+    """Delete document type (only if no documents). SuperAdmin only."""
+    permission_error = require_superadmin(request)
+    if permission_error:
+        return permission_error
+
     doc_type = get_object_or_404(DocumentType, id=type_id)
-    
-    # Check for documents
-    doc_count = doc_type.documents_set.filter(is_active=True).count()
+
+    # Check for documents (reverse FK accessor is the Django default "document_set" —
+    # the Document.type field declares no related_name)
+    doc_count = doc_type.document_set.filter(is_active=True).count()
     if doc_count > 0:
         return error_response(f"Cannot delete. {doc_count} documents use this type.", status_code=status.HTTP_400_BAD_REQUEST)
     

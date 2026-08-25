@@ -1,4 +1,5 @@
 from django.contrib.auth.signals import user_logged_in
+from django.db.models.signals import post_save, post_delete
 from django.dispatch import receiver
 from django.contrib.auth.models import Group
 from django.conf import settings
@@ -7,6 +8,16 @@ import logging
 from user.group_sync import sync_ldap_user_groups
 
 logger = logging.getLogger(__name__)
+
+
+@receiver(post_save, sender="user.User")
+def on_user_save(sender, **kwargs):
+    pass
+
+
+@receiver(post_delete, sender="user.User")
+def on_user_delete(sender, **kwargs):
+    pass
 
 @receiver(user_logged_in)
 def update_ldap_flag_and_assign_groups(sender, user, request, **kwargs):

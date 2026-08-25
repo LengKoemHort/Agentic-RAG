@@ -10,14 +10,18 @@ urlpatterns = [
     
     # Upload endpoints
     path('upload/', views.upload_document, name='upload_document'),
+    path('upload-batch/', views.upload_documents_batch, name='upload_documents_batch'),
 
     # Document management
     # list?active=true&department_id=<id>&type_id=<id>&title=<title>&sort=<field>
     path('list/', views.list_documents, name='list_documents'),
+    path('suggestions/', views.list_document_suggestions, name='list_document_suggestions'),
     path('<uuid:pk>/download/', views.download_document, name='download_document'),
     path('<uuid:pk>/download-token/', views.get_download_token, name='get_download_token'),
     path('<uuid:pk>/index-status/', views.get_document_index_status, name='get_document_index_status'),
     path('<uuid:pk>/pdf-url/', views.get_document_pdf_url, name='get_document_pdf_url'),
+    path('<uuid:pk>/preview/', views.view_document_preview, name='view_document_preview'),
+    path('<uuid:pk>/preview/pages/<int:page_number>/', views.view_document_preview_page, name='view_document_preview_page'),
     path('v/<uuid:pk>/', views.view_document_pdf, name='view_document_pdf'),
     path('<uuid:pk>/update/', views.update_document, name='update_document'),
     path('<uuid:pk>/update-version/', views.update_document_version, name='update_document_version'),

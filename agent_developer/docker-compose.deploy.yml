@@ -1,0 +1,249 @@
+# Standalone compose file used by the Jenkins deploy stages (Jenkinsfile) --
+# run ALONE, never merged with docker-compose.yml via multiple -f flags.
+# (Compose merges `volumes:`/`devices:` lists across -f files rather than
+# replacing them, so merging would silently resurrect the dev bind mount and
+# duplicate the celery-rag GPU reservation.) Unlike docker-compose.yml, this
+# does NOT bind-mount source code -- it runs the immutable image built and
+# scanned in CI, selected via REGISTRY_IMAGE and IMAGE_TAG.
+#
+# This ONE file is used for BOTH UAT and production -- they run as separate
+# Compose projects on the same host (192.168.106.129), distinguished only by
+# which .env sets these vars and which -p project name is passed:
+#
+#   Var             UAT (see ip_port.md)     Production (see ip_port.md)
+#   WEB_PORT         8001                     8000
+#   DB_HOST_PORT     5434                     5433
+#   DB_BIND_ADDR     127.0.0.1                0.0.0.0
+#   QDRANT_HOST_PORT 6334                     6333
+#   QDRANT_BIND_ADDR 127.0.0.1                0.0.0.0
+#   REDIS_HOST_PORT  6381                     6380
+#   REDIS_BIND_ADDR  127.0.0.1                0.0.0.0
+#   BACKUP_ROOT      /mnt/back-up/uat          /mnt/back-up/prod
+#
+# BACKUP_ROOT matters even though it's not in the port table above: the
+# Postgres/Qdrant backup+snapshot bind mounts are absolute host paths, which
+# Compose does NOT namespace by -p project name the way it does named
+# volumes/networks -- without a distinct BACKUP_ROOT per environment, UAT and
+# production would silently write backups/snapshots into the same host
+# directory. Create both subdirectories once on the host before first deploy.
+#
+# (The UAT/prod bind-address split above is your actual current setup per
+# ip_port.md, preserved as-is -- it's the opposite of the "prod is loopback
+# -bound" claim in AGENTS.md, which is stale. Worth a second look someday,
+# not changed here.)
+#
+# Usage (on the deploy host, in that environment's own directory, with a
+# real .env already present there):
+#   export REGISTRY_IMAGE=registry.gitlab.example.com/mis/bi/smartdoc/webapi
+#   export IMAGE_TAG=<git-short-sha>
+#   docker compose -p agent_developer_dev -f docker-compose.deploy.yml pull
+#   docker compose -p agent_developer_dev -f docker-compose.deploy.yml run --rm web python manage.py migrate --noinput
+#   docker compose -p agent_developer_dev -f docker-compose.deploy.yml up -d
+# (swap `-p agent_developer_dev` for `-p agent_developer` when promoting to production)
+
+services:
+    web:
+        image: ${REGISTRY_IMAGE}:${IMAGE_TAG}
+        command: /usr/src/app/entrypoint.sh
+        volumes:
+            - ./certs/:/usr/src/certs/
+            - ./app/models:/usr/src/app/models
+            - ./mediafiles:/usr/src/app/mediafiles
+            - staticfiles:/usr/src/app/staticfiles
+        ports:
+            - ${WEB_PORT}:8001
+        env_file:
+            - ./.env
+        depends_on:
+            db:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+        networks:
+            - net
+        restart: unless-stopped
+        mem_limit: 4g
+        logging:
+            driver: json-file
+            options:
+                max-size: "50m"
+                max-file: "3"
+        healthcheck:
+            test: ["CMD", "curl", "-f", "http://127.0.0.1:8001/health/"]
+            interval: 30s
+            timeout: 10s
+            retries: 3
+            start_period: 40s
+
+    db:
+        image: postgres:15
+        ports:
+            - "${DB_BIND_ADDR}:${DB_HOST_PORT}:5432"
+        volumes:
+            - postgres_data:/var/lib/postgresql/data/
+            - ${BACKUP_ROOT}/postgres:/backups
+        environment:
+            - POSTGRES_USER=postgres
+            - POSTGRES_PASSWORD=postgres
+            - POSTGRES_DB=postgres
+        networks:
+            - net
+        restart: unless-stopped
+        mem_limit: 2g
+        logging:
+            driver: json-file
+            options:
+                max-size: "50m"
+                max-file: "3"
+        healthcheck:
+            test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+
+    qdrant:
+        image: qdrant/qdrant:latest
+        volumes:
+            - qdrant_data:/qdrant/storage
+            - ${BACKUP_ROOT}/qdrant:/qdrant/snapshots
+        ports:
+            - "${QDRANT_BIND_ADDR}:${QDRANT_HOST_PORT}:6333"
+        environment:
+            - QDRANT__SERVICE__HTTP_PORT=6333
+            - QDRANT__TELEMETRY_DISABLED=true
+        restart: unless-stopped
+        mem_limit: 4g
+        logging:
+            driver: json-file
+            options:
+                max-size: "50m"
+                max-file: "3"
+        networks:
+            - net
+
+    redis:
+        image: redis:alpine
+        restart: unless-stopped
+        command: ["redis-server", "--appendonly", "yes"]
+        ports:
+            - "${REDIS_BIND_ADDR}:${REDIS_HOST_PORT}:6379"
+        volumes:
+            - redis_data:/data
+        mem_limit: 1g
+        logging:
+            driver: json-file
+            options:
+                max-size: "50m"
+                max-file: "3"
+        healthcheck:
+            test: ["CMD", "redis-cli", "ping"]
+            interval: 10s
+            timeout: 5s
+            retries: 5
+        networks:
+            - net
+
+    celery:
+        image: ${REGISTRY_IMAGE}:${IMAGE_TAG}
+        entrypoint: /usr/src/app/entrypoint.sh
+        command: celery -A app.core worker -l info -E --concurrency=4 --max-tasks-per-child=1000 -Q celery
+        env_file:
+            - ./.env
+        environment:
+            - HF_HOME=/usr/src/app/models
+        volumes:
+            - ./app/models:/usr/src/app/models
+            - ./mediafiles:/usr/src/app/mediafiles
+            - staticfiles:/usr/src/app/staticfiles
+        depends_on:
+            db:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            qdrant:
+                condition: service_started
+            web:
+                condition: service_started
+        mem_limit: 2g
+        restart: unless-stopped
+        logging:
+            driver: json-file
+            options:
+                max-size: "50m"
+                max-file: "3"
+        networks:
+            - net
+
+    celery-rag:
+        image: ${REGISTRY_IMAGE}:${IMAGE_TAG}
+        entrypoint: /usr/src/app/entrypoint.sh
+        command: celery -A app.core worker -l info -E --concurrency=8 -Q rag --prefetch-multiplier=1 -n rag_worker@%h
+        env_file:
+            - ./.env
+        environment:
+            - HF_HOME=/usr/src/app/models
+            - CELERY_WORKER_TYPE=rag
+        volumes:
+            - ./app/models:/usr/src/app/models
+            - ./mediafiles:/usr/src/app/mediafiles
+            - staticfiles:/usr/src/app/staticfiles
+        depends_on:
+            db:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            qdrant:
+                condition: service_started
+        mem_limit: 8g
+        restart: unless-stopped
+        logging:
+            driver: json-file
+            options:
+                max-size: "50m"
+                max-file: "3"
+        networks:
+            - net
+        deploy:
+            resources:
+                reservations:
+                    devices:
+                        - driver: nvidia
+                          count: all
+                          capabilities: [gpu]
+
+    beat:
+        image: ${REGISTRY_IMAGE}:${IMAGE_TAG}
+        entrypoint: /usr/src/app/entrypoint.sh
+        command: celery -A app.core beat --loglevel=info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+        env_file:
+            - ./.env
+        volumes:
+            - ./app/models:/usr/src/app/models
+        depends_on:
+            db:
+                condition: service_healthy
+            redis:
+                condition: service_healthy
+            web:
+                condition: service_started
+            qdrant:
+                condition: service_started
+        mem_limit: 1g
+        restart: unless-stopped
+        logging:
+            driver: json-file
+            options:
+                max-size: "50m"
+                max-file: "3"
+        networks:
+            - net
+
+volumes:
+    postgres_data:
+    redis_data:
+    qdrant_data:
+    staticfiles:
+
+networks:
+    net:
+        driver: bridge
