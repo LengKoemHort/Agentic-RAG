@@ -1,5 +1,6 @@
 import daisyui from 'daisyui'
 import tailwindcssAnimate from 'tailwindcss-animate'
+import typography from '@tailwindcss/typography'
 
 /** @type {import('tailwindcss').Config} */
 export default {
@@ -11,9 +12,9 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['Noto Sans Khmer', 'Roboto', 'sans-serif'],
-        body: ['Noto Sans Khmer', 'Roboto', 'sans-serif'],
-        heading: ['Noto Sans Khmer', 'Roboto', 'sans-serif'],
+        sans: ['Kantumruy Pro', 'Noto Sans Khmer', 'Roboto', 'sans-serif'],
+        body: ['Kantumruy Pro', 'Noto Sans Khmer', 'Roboto', 'sans-serif'],
+        heading: ['Kantumruy Pro', 'Noto Sans Khmer', 'Roboto', 'sans-serif'],
       },
       fontSize: {
         sm: '0.875rem',
@@ -111,5 +112,5 @@ export default {
       },
     },
   },
-  plugins: [daisyui, tailwindcssAnimate],
+  plugins: [daisyui, tailwindcssAnimate, typography],
 }

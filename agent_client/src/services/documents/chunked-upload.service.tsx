@@ -9,7 +9,7 @@ export interface ChunkedUploadSession {
 }
 
 export async function startChunkedUpload(formData: Record<string, any>) {
-    const res = await API.post("/api/documents/chunked-upload/start/", {
+    const res = await API.post("/document/chunked-upload/start/", {
         ...formData,
         total_chunks: Math.ceil(formData.file_size / CHUNK_SIZE),
     });
@@ -27,7 +27,7 @@ export async function uploadChunk(
     formData.append("chunk_index", chunkIndex.toString());
     formData.append("file", chunkData);
 
-    const res = await API.post("/api/documents/chunked-upload/chunk/", formData, {
+    const res = await API.post("/document/chunked-upload/chunk/", formData, {
         onUploadProgress: (progressEvent) => {
             if (onProgress && progressEvent.total) {
                 const progress = (progressEvent.loaded / progressEvent.total) * 100;
@@ -39,7 +39,7 @@ export async function uploadChunk(
 }
 
 export async function completeChunkedUpload(sessionId: string) {
-    const res = await API.post("/api/documents/chunked-upload/complete/", {
+    const res = await API.post("/document/chunked-upload/complete/", {
         session_id: sessionId,
     });
     return res.data.body;

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { getInactiveDocumentsByPage, restoreDocument } from "@/services/documents/document.service";
 import { DocumentProps } from "@/types/document-type";
 import { Button } from "@/components/ui/button";
+import { logger } from "@/lib/logger";
 
 export default function DocumentArchivePage() {
   const router = useRouter();
@@ -23,7 +24,7 @@ export default function DocumentArchivePage() {
       setHasPreviousPage(result.hasPreviousPage);
       setCurrentPage(page);
     } catch (error) {
-      console.error("Error fetching archived documents:", error);
+      logger.error('archive', "Error fetching archived documents:", error);
     } finally {
       setLoading(false);
     }
@@ -39,7 +40,7 @@ export default function DocumentArchivePage() {
       // Refresh the list
       fetchDocuments(currentPage);
     } catch (error) {
-      console.error("Error restoring document:", error);
+      logger.error('archive', "Error restoring document:", error);
     }
   };
 

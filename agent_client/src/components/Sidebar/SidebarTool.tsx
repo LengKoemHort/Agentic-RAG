@@ -1,11 +1,14 @@
 "use client";
 
-import { Archive, Bot, Folder, Search, Plus } from "lucide-react";
+import { Archive, Bot, Folder, LayoutDashboard, MessageSquare, Search, Plus } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import React, { useState } from "react";
 import SearchModalWrapper from "@/app/(main)/_document-management/(components)/search-modal-wrapper";
 import { createNewChatSession } from "@/services/chats/chat.service";
+import { logger } from "@/lib/logger";
+import { useUser } from "@/context/UserContext";
+import { isSuperAdmin, hasAdminPrivilege } from "@/services/users/user-helper";
 
 export default function SidebarTool({
   minimized = false,
@@ -14,12 +17,18 @@ export default function SidebarTool({
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const { user } = useUser();
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [isCreatingChat, setIsCreatingChat] = useState(false);
 
   const isChatbotActive = pathname === "/c" || pathname.startsWith("/c/");
   const isDocumentActive = pathname === "/d" || pathname === "/d/upload";
   const isArchiveActive = pathname === "/d/archive";
+  const isFeedbackActive = pathname === "/feedback";
+  const isDashboardActive = pathname === "/dashboard";
+  // Feedback: Admin or SuperAdmin. Dashboard: SuperAdmin only.
+  const showFeedbackNav = hasAdminPrivilege(user);
+  const showDashboardNav = isSuperAdmin(user);
 
   const handleNewChat = async () => {
     if (isCreatingChat) return;
@@ -29,7 +38,7 @@ export default function SidebarTool({
       const newSession = await createNewChatSession();
       router.push(`/c/${newSession.id}`);
     } catch (error) {
-      console.error("Failed to create new chat:", error);
+      logger.error('sidebar-tool', "Failed to create new chat:", error);
       router.push("/c");
     } finally {
       setIsCreatingChat(false);
@@ -40,6 +49,12 @@ export default function SidebarTool({
     { href: "/c", icon: Bot, label: "Chatbot", isActive: isChatbotActive },
     { href: "/d", icon: Folder, label: "Document", isActive: isDocumentActive },
     { href: "/d/archive", icon: Archive, label: "Archive", isActive: isArchiveActive },
+    ...(showFeedbackNav
+      ? [{ href: "/feedback", icon: MessageSquare, label: "Feedback", isActive: isFeedbackActive }]
+      : []),
+    ...(showDashboardNav
+      ? [{ href: "/dashboard", icon: LayoutDashboard, label: "Dashboard", isActive: isDashboardActive }]
+      : []),
   ];
 
   const MenuButton = ({ 

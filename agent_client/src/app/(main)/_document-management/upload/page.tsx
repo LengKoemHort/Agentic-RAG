@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import getDepartments from "@/services/documents/department.service";
 import getDocumentTypes from "@/services/documents/document-type.service";
 import { uploadDocument } from "@/services/documents/document.service";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -19,9 +19,15 @@ import { hasDocumentManagementPrivilege } from "@/services/users/user-helper";
 
 registerLocale('en-GB', enGB);
 import { getAccessToken } from "@/lib/token-store";
+import { formatDocumentDateForApi } from "@/lib/document-date";
+import { logger } from "@/lib/logger";
+
+const DOCX_ONLY_ACCEPT =
+  ".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 export default function UploadDocumentPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const { user } = useUser();
 
   useEffect(() => {
@@ -40,7 +46,9 @@ export default function UploadDocumentPage() {
 
   const uploadMutation = useMutation<any, Error, { file_name: string; file_data: string; title: string }>({
     mutationFn: (payload) => uploadDocument(payload),
-    onSuccess: () => {
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["documents"] });
+      await queryClient.invalidateQueries({ queryKey: ["years"] });
       router.push("/d");
     },
     onError: () => {
@@ -96,12 +104,12 @@ export default function UploadDocumentPage() {
     async function fetchData() {
       try {
         const deps = await getDepartments();
-        setDepartments((deps as { id: string; name: string }[]).sort((a, b) => a.name.localeCompare(b.name)));
+        setDepartments(deps as { id: string; name: string }[]);
 
         const docTypes = await getDocumentTypes();
         setDocumentTypes(docTypes);
       } catch (error) {
-        console.error("Error fetching data:", error);
+        logger.error('upload', "Error fetching data:", error);
       }
     }
     fetchData();
@@ -116,7 +124,7 @@ export default function UploadDocumentPage() {
     }
 
     if (!selectedDepartmentId || !selectedDocTypeId) {
-      console.error('Validation failed:', {
+      logger.error('upload', 'Validation failed', {
         selectedDepartmentId,
         selectedDocTypeId
       });
@@ -126,6 +134,11 @@ export default function UploadDocumentPage() {
 
     if (!effectiveDate) {
       alert("Please select effective date.");
+      return;
+    }
+
+    if (expiryDate && effectiveDate && expiryDate < effectiveDate) {
+      alert("Expiry Date must be on or after Effective Date.");
       return;
     }
 
@@ -144,8 +157,8 @@ export default function UploadDocumentPage() {
         memos: memos,
         department_id: selectedDepartmentId,
         type_id: selectedDocTypeId,
-        effective_date: effectiveDate ? effectiveDate.toISOString().split('T')[0] : undefined,
-        expiry_date: expiryDate ? expiryDate.toLocaleDateString('en-CA') : undefined,
+        effective_date: formatDocumentDateForApi(effectiveDate),
+        expiry_date: formatDocumentDateForApi(expiryDate),
       };
       uploadMutation.mutate(payload);
     };
@@ -182,10 +195,19 @@ export default function UploadDocumentPage() {
           <input
             ref={fileInputRef}
             type="file"
+            accept={DOCX_ONLY_ACCEPT}
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files[0]) {
-                setFile(e.target.files[0]);
+                const selectedFile = e.target.files[0];
+                const isDocx = selectedFile.name.toLowerCase().endsWith(".docx");
+                if (!isDocx) {
+                  alert("Only DOCX files are allowed right now.");
+                  e.target.value = "";
+                  setFile(null);
+                  return;
+                }
+                setFile(selectedFile);
               } else {
                 setFile(null);
               }
@@ -277,7 +299,14 @@ export default function UploadDocumentPage() {
 
             <DatePicker
               selected={effectiveDate}
-              onChange={(date: Date | null) => setEffectiveDate(date)}
+              onChange={(date: Date | null) => {
+                if (date) {
+                  const localDate = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0);
+                  setEffectiveDate(localDate);
+                } else {
+                  setEffectiveDate(null);
+                }
+              }}
               dateFormat="dd-MM-yyyy"
               placeholderText="dd-mm-yyyy"
               locale="en-GB"
@@ -297,7 +326,15 @@ export default function UploadDocumentPage() {
 
             <DatePicker
               selected={expiryDate}
-              onChange={(date: Date | null) => setExpiryDate(date)}
+              minDate={effectiveDate ?? undefined}
+              onChange={(date: Date | null) => {
+                if (date) {
+                  const localDate = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0);
+                  setExpiryDate(localDate);
+                } else {
+                  setExpiryDate(null);
+                }
+              }}
               dateFormat="dd-MM-yyyy"
               placeholderText="dd-mm-yyyy"
               locale="en-GB"

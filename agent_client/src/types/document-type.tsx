@@ -45,3 +45,30 @@ export const departmentShortMap: Record<string, string> = {
   Sales: "Sales",
   "Information Technology": "IT",
 };
+
+export function formatDocumentTypeLabel(value?: string): string {
+  if (!value) {
+    return "";
+  }
+
+  const acronyms = new Set(["api", "faq", "hr", "it", "kpi", "pdf", "qa", "sla", "sop", "ui", "ux"]);
+  const smallWords = new Set(["a", "an", "and", "for", "in", "of", "on", "or", "the", "to"]);
+
+  return value
+    .split("_")
+    .filter(Boolean)
+    .map((part, index) => {
+      const lower = part.toLowerCase();
+
+      if (acronyms.has(lower)) {
+        return lower.toUpperCase();
+      }
+
+      if (index > 0 && smallWords.has(lower)) {
+        return lower;
+      }
+
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    })
+    .join(" ");
+}

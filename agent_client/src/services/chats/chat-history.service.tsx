@@ -1,5 +1,6 @@
 import API from "@/lib/axios";
 import { ChatSession } from "@/types/chat-session-type";
+import { logger } from "@/lib/logger";
 
 export async function getChatHistory(page: number = 10, per_page: number = 1) {
   try {
@@ -19,7 +20,7 @@ export async function getChatHistory(page: number = 10, per_page: number = 1) {
 
     return mapped;
   } catch (error) {
-    console.error("Error fetching chat history:", error);
+    logger.error('chat-history', "Error fetching chat history:", error);
     throw error;
   }
 }
@@ -31,7 +32,7 @@ export async function updateChatHistory(session_id: string, title: string) {
     });
     return res.data;
   } catch (error) {
-    console.error("Error updating chat history:", error);
+    logger.error('chat-history', "Error updating chat history:", error);
     throw error;
   }
 }
@@ -40,7 +41,7 @@ export async function deleteChatHistory(session_id: string) {
   try {
     await API.delete(`/api/chats/sessions/${session_id}/delete/`);
   } catch (error) {
-    console.error("Error deleting chat history:", error);
+    logger.error('chat-history', "Error deleting chat history:", error);
     throw error;
   }
 }

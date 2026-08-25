@@ -23,7 +23,7 @@ export function useErrorHandler() {
         const message = err.message;
         // This would integrate with your toast notification system
         // e.g., showToast({ title, message, type: 'error' });
-        console.error(`[${title}] ${message}`);
+        logger.error('handler', `[${title}] ${message}`);
       }
 
       return err;

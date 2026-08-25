@@ -238,6 +238,136 @@ const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(
       };
     }, [revealChrome, scheduleChromeSync]);
 
+    const isDraggingRef = React.useRef(false);
+    const dragStartRef = React.useRef({ x: 0, y: 0, scrollTop: 0, scrollLeft: 0 });
+
+    React.useEffect(() => {
+      const viewport = viewportRef.current;
+      const verticalTrack = verticalTrackRef.current;
+      const verticalThumb = verticalThumbRef.current;
+      const horizontalTrack = horizontalTrackRef.current;
+      const horizontalThumb = horizontalThumbRef.current;
+
+      if (!viewport) return;
+
+      const handleThumbMouseDown = (e: MouseEvent, isVertical: boolean) => {
+        e.preventDefault();
+        e.stopPropagation();
+        isDraggingRef.current = true;
+        dragStartRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          scrollTop: viewport.scrollTop,
+          scrollLeft: viewport.scrollLeft,
+        };
+        document.body.style.cursor = isVertical ? 'grabbing' : 'grabbing';
+        document.body.style.userSelect = 'none';
+      };
+
+      const handleTrackMouseDown = (e: MouseEvent, isVertical: boolean) => {
+        e.preventDefault();
+        e.stopPropagation();
+        
+        const rect = viewport.getBoundingClientRect();
+        const verticalThumbRect = verticalThumb?.getBoundingClientRect();
+        const horizontalThumbRect = horizontalThumb?.getBoundingClientRect();
+        const isOnThumb = isVertical
+          ? Boolean(
+              verticalThumbRect &&
+                e.clientY >= verticalThumbRect.top &&
+                e.clientY <= verticalThumbRect.bottom,
+            )
+          : Boolean(
+              horizontalThumbRect &&
+                e.clientX >= horizontalThumbRect.left &&
+                e.clientX <= horizontalThumbRect.right,
+            );
+        
+        if (isOnThumb) return;
+
+        const maxScroll = isVertical 
+          ? viewport.scrollHeight - viewport.clientHeight 
+          : viewport.scrollWidth - viewport.clientWidth;
+        
+        if (maxScroll <= 0) return;
+
+        const trackPos = isVertical 
+          ? (e.clientY - rect.top) / rect.height 
+          : (e.clientX - rect.left) / rect.width;
+        
+        const targetScroll = trackPos * maxScroll;
+        
+        if (isVertical) {
+          viewport.scrollTo({ top: targetScroll, behavior: 'auto' });
+        } else {
+          viewport.scrollTo({ left: targetScroll, behavior: 'auto' });
+        }
+      };
+
+      const handleMouseMove = (e: MouseEvent) => {
+        if (!isDraggingRef.current) return;
+        
+        const deltaX = e.clientX - dragStartRef.current.x;
+        const deltaY = e.clientY - dragStartRef.current.y;
+        
+        const verticalThumbSize = verticalThumbRef.current?.clientHeight || 0;
+        const verticalTrackSize = verticalTrackRef.current?.clientHeight || 1;
+        const verticalScrollRange = viewport.scrollHeight - viewport.clientHeight;
+        const verticalRatio = verticalScrollRange / (verticalTrackSize - verticalThumbSize);
+        
+        const horizontalThumbSize = horizontalThumbRef.current?.clientWidth || 0;
+        const horizontalTrackSize = horizontalTrackRef.current?.clientWidth || 1;
+        const horizontalScrollRange = viewport.scrollWidth - viewport.clientWidth;
+        const horizontalRatio = horizontalScrollRange / (horizontalTrackSize - horizontalThumbSize);
+
+        if (direction === 'vertical' || direction === 'both') {
+          viewport.scrollTop = dragStartRef.current.scrollTop + deltaY * verticalRatio;
+        }
+        if (direction === 'horizontal' || direction === 'both') {
+          viewport.scrollLeft = dragStartRef.current.scrollLeft + deltaX * horizontalRatio;
+        }
+      };
+
+      const handleMouseUp = () => {
+        isDraggingRef.current = false;
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+      };
+
+      if (verticalThumb) {
+        verticalThumb.addEventListener('mousedown', (e) => handleThumbMouseDown(e, true));
+      }
+      if (horizontalThumb) {
+        horizontalThumb.addEventListener('mousedown', (e) => handleThumbMouseDown(e, false));
+      }
+      if (verticalTrack) {
+        verticalTrack.addEventListener('mousedown', (e) => handleTrackMouseDown(e, true));
+      }
+      if (horizontalTrack) {
+        horizontalTrack.addEventListener('mousedown', (e) => handleTrackMouseDown(e, false));
+      }
+
+      document.addEventListener('mousemove', handleMouseMove);
+      document.addEventListener('mouseup', handleMouseUp);
+
+      return () => {
+        if (verticalThumb) {
+          verticalThumb.removeEventListener('mousedown', (e) => handleThumbMouseDown(e, true));
+        }
+        if (horizontalThumb) {
+          horizontalThumb.removeEventListener('mousedown', (e) => handleThumbMouseDown(e, false));
+        }
+        if (verticalTrack) {
+          verticalTrack.removeEventListener('mousedown', (e) => handleTrackMouseDown(e, true));
+        }
+        if (horizontalTrack) {
+          horizontalTrack.removeEventListener('mousedown', (e) => handleTrackMouseDown(e, false));
+        }
+        document.removeEventListener('mousemove', handleMouseMove);
+        document.removeEventListener('mouseup', handleMouseUp);
+      };
+    }, [direction]);
+
     React.useEffect(() => {
       const viewport = viewportRef.current;
       const prefersReducedMotion = window.matchMedia(
@@ -390,7 +520,6 @@ const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(
             "scroll-shell scroll-viewport h-full w-full rounded-[inherit]",
             directionClasses[direction],
             snapClasses[snap],
-            smooth && "scroll-smooth",
             hideScrollbar ? "scrollbar-hidden" : "scrollbar-minimal",
             className,
           )}

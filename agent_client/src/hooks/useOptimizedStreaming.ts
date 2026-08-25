@@ -1,4 +1,4 @@
-import { useRef, useCallback, useEffect } from 'react';
+import { useRef, useCallback, useEffect, useMemo } from 'react';
 
 interface StreamingConfig {
   throttleMs?: number;       // Minimum ms between UI updates (0 = no throttle)
@@ -111,22 +111,30 @@ export function useOptimizedStreaming(config: StreamingConfig = {}) {
     };
   }, []);
 
-  return {
+  const onUpdateCb = useCallback((callback: (content: string) => void) => {
+    onUpdateRef.current = callback;
+  }, []);
+  const onCompleteCb = useCallback((callback: (response: any) => void) => {
+    onCompleteRef.current = callback;
+  }, []);
+  const onErrorCb = useCallback((callback: (error: any) => void) => {
+    onErrorRef.current = callback;
+  }, []);
+  const getBuffer = useCallback(() => stateRef.current.buffer, []);
+  const isStreamingCb = useCallback(() => stateRef.current.isStreaming, []);
+
+  // Stable object — identity only changes if a callback changes (they're all useCallback with [])
+  return useMemo(() => ({
     startStreaming,
     addChunk,
     completeStreaming,
     errorStreaming,
     stopStreaming,
-    onUpdate: useCallback((callback: (content: string) => void) => {
-      onUpdateRef.current = callback;
-    }, []),
-    onComplete: useCallback((callback: (response: any) => void) => {
-      onCompleteRef.current = callback;
-    }, []),
-    onError: useCallback((callback: (error: any) => void) => {
-      onErrorRef.current = callback;
-    }, []),
-    getBuffer: useCallback(() => stateRef.current.buffer, []),
-    isStreaming: useCallback(() => stateRef.current.isStreaming, []),
-  };
+    onUpdate: onUpdateCb,
+    onComplete: onCompleteCb,
+    onError: onErrorCb,
+    getBuffer,
+    isStreaming: isStreamingCb,
+  }), [startStreaming, addChunk, completeStreaming, errorStreaming, stopStreaming,
+       onUpdateCb, onCompleteCb, onErrorCb, getBuffer, isStreamingCb]);
 }

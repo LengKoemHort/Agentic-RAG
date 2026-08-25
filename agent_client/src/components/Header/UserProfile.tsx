@@ -4,6 +4,7 @@ import { clearTokens } from "@/lib/token-store";
 import { useRouter } from "next/navigation";
 import { useUser } from "@/context/UserContext";
 import Link from "next/link";
+import Image from "next/image";
 
 export default function UserProfile() {
   const [open, setOpen] = useState(false);
@@ -16,7 +17,7 @@ export default function UserProfile() {
 
   const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "";
   const avatarUrl = user?.avatar
-    ? (user.avatar.startsWith("http") ? user.avatar : `${API_BASE_URL}${user.avatar}`)
+    ? (user.avatar.startsWith("http") || user.avatar.startsWith("/") ? user.avatar : `${API_BASE_URL}${user.avatar}`)
     : null;
 
   useEffect(() => {
@@ -46,9 +47,12 @@ export default function UserProfile() {
         <div className="avatar avatar-online avatar-placeholder rounded-full border border-border/70">
           {avatarUrl ? (
             <div className="h-9 w-9 overflow-hidden rounded-full">
-              <img
+              <Image
                 src={avatarUrl}
                 alt="Avatar"
+                width={36}
+                height={36}
+                unoptimized
                 className="w-full h-full object-cover"
               />
             </div>

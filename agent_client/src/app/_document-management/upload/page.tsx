@@ -12,6 +12,8 @@ import { enGB } from "date-fns/locale";
 
 registerLocale('en-GB', enGB);
 import { ArrowLeft } from "lucide-react";
+import { formatDocumentDateForApi } from "@/lib/document-date";
+import { logger } from "@/lib/logger";
 
 export default function UploadDocumentPage() {
   const router = useRouter();
@@ -27,6 +29,7 @@ export default function UploadDocumentPage() {
   const [unit, setUnit] = useState("");
   const [branch, setBranch] = useState("");
   const [effectiveDate, setEffectiveDate] = useState<Date | null>(null);
+  const [expiryDate, setExpiryDate] = useState<Date | null>(null);
   const [memos, setMemos] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -38,6 +41,11 @@ export default function UploadDocumentPage() {
 
     if (!file) {
       alert("Please select a file");
+      return;
+    }
+
+    if (expiryDate && effectiveDate && expiryDate < effectiveDate) {
+      alert("Expiry Date must be on or after Effective Date.");
       return;
     }
 
@@ -70,14 +78,15 @@ export default function UploadDocumentPage() {
         memos: memos,
         department_id: selectedDepartmentId,
         type_id: selectedDocTypeId,
-        effective_date: effectiveDate ? effectiveDate.toISOString().split('T')[0] : null,
+        effective_date: formatDocumentDateForApi(effectiveDate) || null,
+        expiry_date: formatDocumentDateForApi(expiryDate) || null,
       };
 
       const result = await API.post("/api/documents/upload/", payload);
       console.log("Upload successful:", result.data);
       router.push("/d");
     } catch (error) {
-      console.error("Error uploading document:", error);
+      logger.error('upload', "Error uploading document:", error);
       alert("Failed to upload document");
     } finally {
       setIsUploading(false);
@@ -277,8 +286,9 @@ export default function UploadDocumentPage() {
           </div>
         </div>
 
-        {/* Effective Date */}
-        <div className="flex flex-col gap-1">
+        {/* Effective Date and Expiry Date */}
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="flex flex-col gap-1">
           <label className="text-sm font-medium">
             <div className="flex gap-x-2">
               <div>Effective Date</div>
@@ -296,6 +306,26 @@ export default function UploadDocumentPage() {
             required
             disabled={isUploading}
           />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label className="text-sm font-medium">
+              <div className="flex gap-x-2">
+                <div>Expiry Date</div>
+              </div>
+            </label>
+
+            <DatePicker
+              selected={expiryDate}
+              onChange={(date: Date | null) => setExpiryDate(date)}
+              minDate={effectiveDate ?? undefined}
+              dateFormat="dd-MM-yyyy"
+              placeholderText="dd-mm-yyyy"
+              locale={enGB}
+              className="w-full bg-base-100 px-3 py-2 rounded-md"
+              disabled={isUploading}
+            />
+          </div>
         </div>
 
         <div className="flex justify-center">

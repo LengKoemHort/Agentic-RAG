@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { DocumentProps } from "@/types/document-type";
 
 interface MobileDocumentDetailProps {
@@ -31,11 +32,10 @@ export default function MobileDocumentDetail({
         <div className="p-6 space-y-2">
           {/* Title and Version */}
           <div className="grid grid-cols-[1fr_2fr_4fr] space-y-2">
-            <img
+            <Image
               className="rounded-sm"
               src="/PDFicon.svg"
               alt="PDF"
-              sizes="auto"
               height={42}
               width={28}
             />

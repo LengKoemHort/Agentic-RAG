@@ -3,6 +3,7 @@ import { useState, useRef, useCallback, useEffect } from "react";
 interface UseAudioRecorderOptions {
     onRecordingComplete?: (blob: Blob, duration: number) => void;
     onError?: (error: Error) => void;
+    apiBaseUrl?: string;
 }
 
 interface UseAudioRecorderReturn {
@@ -15,7 +16,8 @@ interface UseAudioRecorderReturn {
 }
 
 /**
- * Custom hook for managing audio recording
+ * Custom hook for managing audio recording in the browser.
+ * The chat flow already uploads the recorded blob to the backend after recording.
  */
 export function useAudioRecorder(
     options: UseAudioRecorderOptions = {}
@@ -30,28 +32,47 @@ export function useAudioRecorder(
     const animationRef = useRef<number | undefined>(undefined);
     const recordStartTimeRef = useRef<number>(0);
     const audioChunksRef = useRef<Blob[]>([]);
+    const streamRef = useRef<MediaStream | null>(null);
 
     const closeAudioContext = useCallback(async () => {
         if (audioContextRef.current && audioContextRef.current.state !== "closed") {
             await audioContextRef.current.close();
-            audioContextRef.current = null;
         }
+        audioContextRef.current = null;
+        analyserRef.current = null;
+    }, []);
+
+    const stopStreamTracks = useCallback(() => {
+        streamRef.current?.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
     }, []);
 
     const updateAudioLevel = useCallback(() => {
-        if (analyserRef.current) {
-            const dataArray = new Uint8Array(analyserRef.current.frequencyBinCount);
-            analyserRef.current.getByteFrequencyData(dataArray);
-            const average = dataArray.reduce((a, b) => a + b) / dataArray.length;
-            setAudioLevel(Math.min(average / 128, 1));
-            setDuration((Date.now() - recordStartTimeRef.current) / 1000);
-            animationRef.current = requestAnimationFrame(updateAudioLevel);
+        if (!analyserRef.current) {
+            return;
         }
+
+        const dataArray = new Uint8Array(analyserRef.current.frequencyBinCount);
+        analyserRef.current.getByteFrequencyData(dataArray);
+        const average = dataArray.reduce((sum, value) => sum + value, 0) / dataArray.length;
+
+        setAudioLevel(Math.min(average / 128, 1));
+        setDuration((Date.now() - recordStartTimeRef.current) / 1000);
+        animationRef.current = requestAnimationFrame(updateAudioLevel);
     }, []);
 
     const startRecording = useCallback(async () => {
         try {
+            if (
+                typeof window === "undefined" ||
+                !navigator.mediaDevices?.getUserMedia ||
+                typeof MediaRecorder === "undefined"
+            ) {
+                throw new Error("Audio recording is not supported in this browser.");
+            }
+
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            streamRef.current = stream;
             recordStartTimeRef.current = Date.now();
             audioChunksRef.current = [];
 
@@ -59,92 +80,110 @@ export function useAudioRecorder(
                 audioContextRef.current = new AudioContext();
             }
 
+            if (audioContextRef.current.state === "suspended") {
+                await audioContextRef.current.resume();
+            }
+
             analyserRef.current = audioContextRef.current.createAnalyser();
-            const source = audioContextRef.current.createMediaStreamSource(stream);
-            source.connect(analyserRef.current);
             analyserRef.current.fftSize = 256;
 
-            mediaRecorderRef.current = new MediaRecorder(stream);
+            const source = audioContextRef.current.createMediaStreamSource(stream);
+            source.connect(analyserRef.current);
+
+            const preferredMimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+                ? "audio/webm;codecs=opus"
+                : undefined;
+
+            mediaRecorderRef.current = preferredMimeType
+                ? new MediaRecorder(stream, { mimeType: preferredMimeType })
+                : new MediaRecorder(stream);
+
             mediaRecorderRef.current.ondataavailable = (event) => {
-                if (event.data.size > 0) audioChunksRef.current.push(event.data);
+                if (event.data.size > 0) {
+                    audioChunksRef.current.push(event.data);
+                }
             };
 
             mediaRecorderRef.current.start();
             setIsRecording(true);
+            setAudioLevel(0);
+            setDuration(0);
             updateAudioLevel();
         } catch (error) {
-            const err = error instanceof Error ? error : new Error("Failed to access microphone");
+            stopStreamTracks();
+            await closeAudioContext();
+
+            const err =
+                error instanceof Error ? error : new Error("Failed to access microphone");
             options.onError?.(err);
-            throw err;
         }
-    }, [updateAudioLevel, options]);
+    }, [closeAudioContext, options, stopStreamTracks, updateAudioLevel]);
 
     const stopRecording = useCallback(async () => {
         return new Promise<void>((resolve) => {
-            if (mediaRecorderRef.current && isRecording) {
-                const recordedDuration = duration;
-
-                mediaRecorderRef.current.onstop = () => {
-                    const audioBlob = new Blob(audioChunksRef.current, {
-                        type: "audio/webm",
-                    });
-                    options.onRecordingComplete?.(audioBlob, recordedDuration);
-                    resolve();
-                };
-
-                mediaRecorderRef.current.stop();
-                setIsRecording(false);
-                setAudioLevel(0);
-                setDuration(0);
-
-                if (animationRef.current) {
-                    cancelAnimationFrame(animationRef.current);
-                }
-
-                if (mediaRecorderRef.current.stream) {
-                    mediaRecorderRef.current.stream
-                        .getTracks()
-                        .forEach((track) => track.stop());
-                }
-
-                closeAudioContext();
-            } else {
+            if (!mediaRecorderRef.current || !isRecording) {
                 resolve();
+                return;
             }
-        });
-    }, [isRecording, duration, closeAudioContext, options]);
 
-    const cancelRecording = useCallback(() => {
-        if (mediaRecorderRef.current && isRecording) {
-            mediaRecorderRef.current.stop();
+            const recorder = mediaRecorderRef.current;
+            const recordedDuration = duration;
+
+            recorder.onstop = () => {
+                const audioBlob = new Blob(audioChunksRef.current, {
+                    type: recorder.mimeType || "audio/webm",
+                });
+                options.onRecordingComplete?.(audioBlob, recordedDuration);
+                audioChunksRef.current = [];
+                mediaRecorderRef.current = null;
+                resolve();
+            };
+
+            recorder.stop();
             setIsRecording(false);
             setAudioLevel(0);
             setDuration(0);
 
             if (animationRef.current) {
                 cancelAnimationFrame(animationRef.current);
+                animationRef.current = undefined;
             }
 
-            if (mediaRecorderRef.current.stream) {
-                mediaRecorderRef.current.stream
-                    .getTracks()
-                    .forEach((track) => track.stop());
-            }
+            stopStreamTracks();
+            void closeAudioContext();
+        });
+    }, [closeAudioContext, duration, isRecording, options, stopStreamTracks]);
 
-            closeAudioContext();
-            audioChunksRef.current = [];
+    const cancelRecording = useCallback(() => {
+        if (!mediaRecorderRef.current || !isRecording) {
+            return;
         }
-    }, [isRecording, closeAudioContext]);
 
-    // Cleanup on unmount
+        mediaRecorderRef.current.stop();
+        mediaRecorderRef.current = null;
+        audioChunksRef.current = [];
+        setIsRecording(false);
+        setAudioLevel(0);
+        setDuration(0);
+
+        if (animationRef.current) {
+            cancelAnimationFrame(animationRef.current);
+            animationRef.current = undefined;
+        }
+
+        stopStreamTracks();
+        void closeAudioContext();
+    }, [closeAudioContext, isRecording, stopStreamTracks]);
+
     useEffect(() => {
         return () => {
             if (animationRef.current) {
                 cancelAnimationFrame(animationRef.current);
             }
-            closeAudioContext();
+            stopStreamTracks();
+            void closeAudioContext();
         };
-    }, [closeAudioContext]);
+    }, [closeAudioContext, stopStreamTracks]);
 
     return {
         isRecording,

@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from "react";
+import { logger } from "@/lib/logger";
 
 interface UseAudioPlayerOptions {
     onEnded?: () => void;
@@ -57,7 +58,7 @@ export function useAudioPlayer(options: UseAudioPlayerOptions = {}): UseAudioPla
             audioRef.current.play()
                 .then(() => setIsPlaying(true))
                 .catch((error) => {
-                    console.error("Failed to resume audio:", error);
+                    logger.error('audio', "Failed to resume audio:", error);
                     options.onError?.(error);
                     setIsPlaying(false);
                 });
@@ -100,7 +101,7 @@ export function useAudioPlayer(options: UseAudioPlayerOptions = {}): UseAudioPla
         audio.play()
             .then(() => setIsPlaying(true))
             .catch((error) => {
-                console.error("Failed to play audio:", error);
+                logger.error('audio', "Failed to play audio:", error);
                 options.onError?.(error);
                 cleanup();
             });

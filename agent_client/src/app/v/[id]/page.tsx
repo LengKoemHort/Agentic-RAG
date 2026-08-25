@@ -9,21 +9,41 @@ import API from '@/lib/axios';
 export default function PDFViewPage() {
   const params = useParams();
   const id = params.id as string;
-  const { hasDownloadPrivilege } = useUser();
+  const { user, hasDownloadPrivilege } = useUser();
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (id) {
-      // Get a token for viewing the document with view=true for inline display
+      // The backend returns a role-aware view_url for preview-only users.
       API.get(`/api/documents/${id}/download-token/`)
         .then((response) => {
-          const { download_url } = response.data;
-          const baseURL = process.env.NEXT_PUBLIC_API_BASE_URL || "";
-          // Add view=true to make it inline (for viewing PDFs)
-          const fullUrl = `${baseURL}${download_url}&view=true`;
-          setPdfUrl(fullUrl);
+          const { view_url, download_url } = response.data;
+          const resolvedPath = view_url || download_url;
+
+          if (!resolvedPath) {
+            throw new Error("Document preview URL is unavailable.");
+          }
+
+          // Use the frontend's own origin so the iframe goes through the Next.js proxy,
+          // avoiding mixed-content blocking when the frontend is served over HTTPS.
+          const fullUrl = new URL(resolvedPath, window.location.origin);
+
+          if (!view_url) {
+            fullUrl.searchParams.set('view', 'true');
+          }
+
+          const resolvedUrl = fullUrl.toString();
+
+          // Let download-capable roles use the browser's native PDF viewer so
+          // built-in shortcuts like Ctrl+S and Ctrl+P work against the document.
+          if (hasDownloadPrivilege) {
+            window.location.replace(resolvedUrl);
+            return;
+          }
+
+          setPdfUrl(resolvedUrl);
         })
         .catch((err: unknown) => {
           setError(getErrorMessage(err));
@@ -32,12 +52,14 @@ export default function PDFViewPage() {
           setLoading(false);
         });
     }
-  }, [id]);
+  }, [hasDownloadPrivilege, id]);
 
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center">
-        <div className="text-lg">Loading PDF...</div>
+        <div className="text-lg">
+          {hasDownloadPrivilege ? 'Opening PDF viewer...' : 'Loading PDF...'}
+        </div>
       </div>
     );
   }
@@ -72,11 +94,13 @@ export default function PDFViewPage() {
     );
   }
 
+  const pdfViewerUrl = `${pdfUrl}#toolbar=${hasDownloadPrivilege ? '1' : '0'}&view=FitH&zoom=page-width&navpanes=0&pagemode=none`;
+
   return (
-    <div className="min-h-screen">
+    <div className="min-h-screen bg-base-200">
       <iframe
-        src={`${pdfUrl}#toolbar=${hasDownloadPrivilege ? '1' : '0'}`}
-        className="w-full h-screen border-0"
+        src={pdfViewerUrl}
+        className="w-full h-screen border-0 bg-white"
         title="PDF Viewer"
       />
     </div>

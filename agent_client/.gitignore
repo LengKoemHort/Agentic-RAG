@@ -1,0 +1,30 @@
+# Secrets / local config
+.env
+.env.*
+!.env.example
+env_prod
+
+# Node / Next.js
+node_modules/
+.next/
+.turbo/
+npm-debug.log*
+
+# Build artifacts
+dist/
+out/
+*.tsbuildinfo
+
+# Python bytecode and local application logs
+__pycache__/
+*.py[cod]
+logs/
+
+# TLS material
+certs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -13,6 +13,7 @@ import getYears from "@/services/documents/year.service";
 import getDocumentTypes from "@/services/documents/document-type.service";
 import { departmentShortMap, DocumentProps } from "@/types/document-type";
 import { hasDocumentManagementPrivilege } from "@/services/users/user-helper";
+import { getDocumentDateTimestamp } from "@/lib/document-date";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import React, { useEffect, useState } from "react";
@@ -20,17 +21,18 @@ import SelectDropdown from "../(components)/drop-down";
 import DocumentCard from "../(components)/document-card";
 import { getInactiveDocumentsByPage } from "@/services/documents/document.service";
 import TableHeader from "../(components)/table-header";
+import { documentTableMinWidthClass } from "../(components)/table-grid";
 import { useUser } from "@/context/UserContext";
 const table_headers = [
   "Title",
   "Version",
-  "Size",
   "Memos",
   "Effective Date",
   "Document Type",
   "Department",
   "Status",
-  "\u00A0",
+  "View",
+  "Actions",
 ];
 
 interface Option {
@@ -123,11 +125,11 @@ export default function DocumentManagement() {
 
     // Apply sorting only (filtering is done server-side)
     filtered.sort((a: DocumentProps, b: DocumentProps) => {
-      const dateA = new Date(a.effective_date || a.published_date);
-      const dateB = new Date(b.effective_date || b.published_date);
+      const dateA = getDocumentDateTimestamp(a.effective_date || a.published_date);
+      const dateB = getDocumentDateTimestamp(b.effective_date || b.published_date);
       return period === "latest"
-        ? dateB.getTime() - dateA.getTime()
-        : dateA.getTime() - dateB.getTime();
+        ? dateB - dateA
+        : dateA - dateB;
     });
 
     return filtered;
@@ -213,7 +215,7 @@ export default function DocumentManagement() {
                 title={document.title}
                 code={document.code}
                 onOptionsClick={() => handleOpenOptions(document.id)}
-                disableViewFile={true}
+                disableViewFile={false}
               />
             ))}
             <Pignation
@@ -322,13 +324,15 @@ export default function DocumentManagement() {
           {/* Scrollable content area */}
           <div className="flex-1 min-h-0 overflow-y-auto min-w-0">
             <div className="max-w-7xl mx-auto px-4 sm:px-6">
-              {/* Table header, Sticky within scroll container */}
-              <div className="sticky top-0 bg-base-100 z-1">
-                <TableHeader headers={table_headers} />
-              </div>
+              <div className="overflow-x-auto pb-2">
+                <div className={documentTableMinWidthClass}>
+                  {/* Table header, Sticky within scroll container */}
+                  <div className="sticky top-0 bg-base-100 z-1">
+                    <TableHeader headers={table_headers} />
+                  </div>
 
-              {/* documents */}
-              <div className="space-y-4 mt-4">
+                  {/* documents */}
+                  <div className="space-y-4 mt-4">
                 {filteredDocs.map((document) => (
                   <DocumentCard
                     key={document.id}
@@ -337,7 +341,6 @@ export default function DocumentManagement() {
                     title={document.title}
                     code={document.code}
                     version={document.version}
-                    file_size={document.file_size}
                     publisher_name={document.publisher_name}
                     published_date={document.published_date}
                     effective_date={document.effective_date}
@@ -350,21 +353,23 @@ export default function DocumentManagement() {
                     hardDelete={true}
                     onDelete={() => handleOptimisticDelete(document.id)}
                     onRestore={() => queryClient.invalidateQueries({ queryKey: ["documents"] })}
-                    disableViewFile={true}
+                    disableViewFile={false}
                     showIsVectorProcessed={false}
                   />
                 ))}
 
-                <Pignation
-                  currentPage={currentPage}
-                  hasNextPage={hasNextPage}
-                  hasPreviousPage={hasPreviousPage}
-                  onPageChange={(page) => setCurrentPage(page)}
-                />
+                  <Pignation
+                    currentPage={currentPage}
+                    hasNextPage={hasNextPage}
+                    hasPreviousPage={hasPreviousPage}
+                    onPageChange={(page) => setCurrentPage(page)}
+                  />
+                </div>
               </div>
             </div>
           </div>
         </div>
+      </div>
       )}
     </>
   );

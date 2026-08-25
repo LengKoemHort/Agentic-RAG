@@ -57,6 +57,12 @@ export default function MainLayout({
     }
   }, [router]);
 
+  useEffect(() => {
+    if (!isMobile && sidebarMobileOpen) {
+      setSidebarMobileOpen(false);
+    }
+  }, [isMobile, sidebarMobileOpen]);
+
   if (!authChecked) {
     return <LoadingScreen />;
   }
@@ -101,8 +107,10 @@ export default function MainLayout({
 
               <main
                 className={cn(
-                  "flex-1 min-h-0 min-w-0 px-3 pb-3 pt-1 sm:px-4 sm:pb-4 md:px-5 md:pb-5 md:pt-2",
-                  isChatRoute ? "overflow-hidden" : "overflow-auto",
+                  "flex-1 min-h-0 min-w-0 px-3 pt-1 sm:px-4 md:px-5 md:pt-2",
+                  isChatRoute
+                    ? "overflow-hidden pb-0"
+                    : "overflow-auto pb-3 sm:pb-4 md:pb-5",
                 )}
               >
                 {children}

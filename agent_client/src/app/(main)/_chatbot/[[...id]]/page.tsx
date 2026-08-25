@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import { ChatMessage } from "@/types/message-type";
 import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
@@ -9,45 +9,15 @@ import transformBackendMessage from "@/lib/chat-message-transform";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { askBot, streamBotResponse, getChatSessionMessages, getChatSessions } from "@/services/chats/chat.service";
 import { ArrowDown, FileText, MessageCircle, Lightbulb } from "lucide-react";
+import { extractSuggestions } from "@/lib/suggestion-utils";
+import { isTimeoutError, isNetworkError } from "@/lib/error-handler";
 
 import { useChatContext } from "@/context/ChatContext";
 import ScrollArea from "@/components/ui/scroll-area";
 import { useUser } from "@/context/UserContext";
 import { useChatAutoScroll } from "@/hooks/useChatAutoScroll";
 import { useOptimizedStreaming } from "@/hooks/useOptimizedStreaming";
-
-const extractSuggestions = (payload: any): string[] | undefined => {
-  if (!payload || typeof payload !== "object") return undefined;
-
-  const rawSuggestions =
-    payload.suggestions ??
-    payload.data?.suggestions ??
-    payload.body?.suggestions ??
-    payload.follow_up_questions ??
-    payload.data?.follow_up_questions ??
-    payload.body?.follow_up_questions ??
-    payload.followup_questions ??
-    payload.data?.followup_questions ??
-    payload.body?.followup_questions ??
-    payload.followUpQuestions;
-
-  if (!Array.isArray(rawSuggestions)) {
-    return undefined;
-  }
-
-  const normalized = rawSuggestions
-    .map((item: any) => {
-      if (typeof item === "string") return item.trim();
-      if (item && typeof item === "object") {
-        const candidate = item.question ?? item.text ?? item.title;
-        return typeof candidate === "string" ? candidate.trim() : "";
-      }
-      return "";
-    })
-    .filter((text: string) => text.length > 0);
-
-  return normalized.length > 0 ? normalized : undefined;
-};
+import { logger } from "@/lib/logger";
 
 const extractSessionId = (payload: any): string | undefined => {
   if (!payload || typeof payload !== "object") return undefined;
@@ -69,6 +39,21 @@ const extractSessionId = (payload: any): string | undefined => {
   }
 
   return undefined;
+};
+
+const withReferenceHtml = (reference: any) => {
+  if (!reference || typeof reference !== "object") return reference;
+  const html = typeof reference.html === "string" ? reference.html : "";
+  return { ...reference, html };
+};
+
+const formatPageDisplay = (pages?: unknown, page?: unknown): string => {
+  const pageList = Array.isArray(pages)
+    ? pages.map((p) => Number(p)).filter((p) => Number.isFinite(p))
+    : [];
+  if (pageList.length > 0) return `page ${pageList.join(",")}`;
+  const onePage = Number(page);
+  return Number.isFinite(onePage) ? `page ${onePage}` : "N/A";
 };
 
 export default function Chatbot() {
@@ -97,7 +82,7 @@ export default function Chatbot() {
   }, []);
 
   // Validate session when on /c (no session ID) - check if current session still exists
-  const { data: sessions = [] } = useQuery({
+  const { data: sessions = [], isFetched: hasFetchedSessions } = useQuery({
     queryKey: ['sessions'],
     queryFn: () => getChatSessions(),
     enabled: !sessionId, // Only run when no session ID in URL
@@ -105,23 +90,22 @@ export default function Chatbot() {
 
   useEffect(() => {
     // When on /c (no session ID), verify current session is valid
-    if (!sessionId && isHydrated) {
+    if (!sessionId && isHydrated && hasFetchedSessions) {
       const currentSessionIdFromContext = currentSessionId;
-      
+
       // If there's a current session ID in context, check if it still exists
-      if (currentSessionIdFromContext && sessions.length > 0) {
+      if (currentSessionIdFromContext) {
         const sessionExists = sessions.some((s: any) => s.id === currentSessionIdFromContext);
         if (!sessionExists) {
           // Session was deleted - reset to new chat
           clearChat();
-          setCurrentSessionId(null);
         }
       } else if (!currentSessionIdFromContext && messages.length > 0 && !isChatStarted) {
         // No session AND no active chat in progress — orphaned state, reset it
         clearChat();
       }
     }
-  }, [sessionId, sessions, currentSessionId, messages, isChatStarted, isHydrated, clearChat, setCurrentSessionId]);
+  }, [sessionId, sessions, currentSessionId, messages, isChatStarted, isHydrated, hasFetchedSessions, clearChat]);
 
   const [uiError, setUiError] = useState<string | null>(null);
   const queryClient = useQueryClient();
@@ -132,6 +116,8 @@ export default function Chatbot() {
 
   // Refs
   const streamControllerRef = useRef<{ close: () => void; abort: () => void } | null>(null);
+  // Holds the fallback timeout for streaming (cleared when onComplete/onError fires)
+  const streamTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Optimized streaming hook - immediate updates like Google AI
   const streaming = useOptimizedStreaming({
@@ -178,6 +164,10 @@ export default function Chatbot() {
             answer: newAnswer,
             isTyping: true,
           };
+          
+          // Trigger auto-scroll during streaming
+          setTimeout(() => maybeScrollToBottom(), 10);
+          
           return updatedMessages;
         }
         return prev;
@@ -185,12 +175,29 @@ export default function Chatbot() {
     });
 
     streaming.onComplete((response: any) => {
+      if (streamTimeoutRef.current) {
+        clearTimeout(streamTimeoutRef.current);
+        streamTimeoutRef.current = null;
+      }
       const responseSuggestions = extractSuggestions(response);
+      const suggestionsFieldPresent = Boolean(
+        response &&
+          typeof response === "object" &&
+          (
+            Object.prototype.hasOwnProperty.call(response, "suggestions") ||
+            Object.prototype.hasOwnProperty.call(response?.data || {}, "suggestions") ||
+            Object.prototype.hasOwnProperty.call(response?.body || {}, "suggestions")
+          )
+      );
+      if (responseSuggestions) {
+        console.log('[FollowUp] Streaming onComplete found suggestions:', responseSuggestions.length);
+      } else if (suggestionsFieldPresent) {
+        console.log('[FollowUp] Streaming onComplete: suggestions intentionally empty');
+      } else {
+        logger.warn('chat', '[FollowUp] Streaming onComplete: no suggestions extracted. Response keys:', Object.keys(response || {}).join(','));
+      }
       const responseSessionId = extractSessionId(response);
       setUiError(null);
-
-      // Stop the typing indicator immediately
-      setMessages((prev) => prev.map(msg => msg.id === "bot-streaming" ? { ...msg, isTyping: false } : msg));
 
       // Update session ID if it was a new session
       let finalSessionId = currentSessionId || sessionId;
@@ -203,7 +210,7 @@ export default function Chatbot() {
       }
       queryClient.invalidateQueries({ queryKey: ['sessions'] });
 
-      // Replace streaming message with final message(s)
+      // Replace streaming message with final message(s) - single setState to avoid intermediate states
       setMessages((prev) => {
         let updatedMessages = prev.filter(msg => msg.id !== "bot-streaming");
         
@@ -212,17 +219,22 @@ export default function Chatbot() {
             let documentReferences: any[] = [];
             
             if (Array.isArray(response.document_references) && response.document_references[index]) {
-              documentReferences = [response.document_references[index]];
+              documentReferences = [withReferenceHtml(response.document_references[index])];
             } else if (answer.document_reference) {
+              const answerDocRef = withReferenceHtml(answer.document_reference);
               documentReferences.push({
-                doc_id: answer.document_reference.doc_id,
-                file_name: answer.document_reference.file_name,
-                file_url: answer.document_reference.file_url,
+                ...answerDocRef,
+                doc_id: answerDocRef.doc_id,
+                file_name: answerDocRef.file_name,
+                file_url: answerDocRef.file_url,
                 chunks_count: 1,
                 max_score: answer.score || 0.5,
                 scores_str: answer.score ? answer.score.toFixed(2) : '0.50',
-                pages: answer.document_reference.page ? [answer.document_reference.page] : [],
-                page_display: answer.document_reference.page ? `p. ${answer.document_reference.page}` : "N/A"
+                pages: Array.isArray(answerDocRef.pages)
+                  ? answerDocRef.pages
+                  : (answerDocRef.page ? [answerDocRef.page] : []),
+                page_display: formatPageDisplay(answerDocRef.pages, answerDocRef.page),
+                html: answerDocRef.html || "",
               });
             } else if (answer.doc_id && answer.file_name) {
               documentReferences.push({
@@ -232,13 +244,17 @@ export default function Chatbot() {
                 chunks_count: 1,
                 max_score: answer.score || 0.5,
                 scores_str: answer.score ? answer.score.toFixed(2) : '0.50',
-                pages: answer.page ? [answer.page] : [],
-                page_display: answer.page ? `p. ${answer.page}` : "N/A"
+                pages: Array.isArray(answer.pages) ? answer.pages : (answer.page ? [answer.page] : []),
+                page_display: formatPageDisplay(answer.pages, answer.page),
+                html: answer.html,
               });
             }
 
-            // Use combined_answer if available, otherwise fallback to answer.text
-            const messageContent = response.combined_answer || answer.text || "";
+            const rawMessageContent =
+              response.answers.length === 1
+                ? (response.combined_answer || answer.text || "")
+                : (answer.text || "");
+            const messageContent = rawMessageContent;
             
             const botMsg: ChatMessage = {
               id: `bot-${Date.now()}-${index}`,
@@ -255,7 +271,7 @@ export default function Chatbot() {
               documentReferences: documentReferences,
               suggestions: index === 0 ? responseSuggestions : undefined,
             };
-            
+
             updatedMessages.push(botMsg);
           });
         } else if (response?.full_answer) {
@@ -268,11 +284,11 @@ export default function Chatbot() {
               chunks_count: 1,
               max_score: response.full_answer.score || 0.5,
               pages: response.full_answer.pages || [],
-              page_display: response.full_answer.page_display || "N/A"
+              page_display: response.full_answer.page_display || "N/A",
+              html: response.full_answer.html || "",
             });
           }
 
-          // Use combined_answer if available, otherwise fallback to text
           const fullAnswerContent = response.combined_answer || response.full_answer.text || "";
           
           const botMsg: ChatMessage = {
@@ -332,7 +348,11 @@ export default function Chatbot() {
     });
 
     streaming.onError((error: any) => {
-      console.error("Streaming error:", error);
+      if (streamTimeoutRef.current) {
+        clearTimeout(streamTimeoutRef.current);
+        streamTimeoutRef.current = null;
+      }
+      logger.error('chat', "Streaming error:", error);
       setMessages((prev) => {
         const withoutStreaming = prev.filter((msg) => msg.id !== "bot-streaming");
         const lastUserMessage = withoutStreaming.filter(msg => msg.sender === "user").pop();
@@ -348,8 +368,13 @@ export default function Chatbot() {
     onSuccess: (data) => {
       setUiError(null);
       const backendMessages = data.body;
+      if (backendMessages?.suggestions) {
+        console.log('[FollowUp] Backend returned suggestions:', backendMessages.suggestions.length);
+      } else {
+        logger.warn('chat', '[FollowUp] No suggestions in backend response');
+      }
       setMessages((prev: ChatMessage[]) => {
-        const withoutTyping = prev.filter((msg) => msg.id !== "bot-typing");
+        const withoutTyping = prev.filter((msg) => msg.id !== "bot-streaming");
         const lastUserMessage = withoutTyping.filter(msg => msg.sender === "user").pop();
         const chatMessages = transformBackendMessage(
           backendMessages,
@@ -394,9 +419,12 @@ export default function Chatbot() {
         setMessages(chatMessages);
         setIsChatStarted(chatMessages.length > 0);
         setCurrentSessionId(sessionId);
+        // Scroll to bottom after messages are rendered
+        setTimeout(() => scrollToBottom(true), 100);
       } catch (err: any) {
-        console.error("Error loading session:", err);
+        logger.error('chat', "Error loading session:", err);
         if (err?.response?.status === 404) {
+          clearChat();
           router.push("/c");
         } else {
           setMessages([]);
@@ -412,7 +440,9 @@ export default function Chatbot() {
     setMessages,
     setIsChatStarted,
     setCurrentSessionId,
+    clearChat,
     router,
+    scrollToBottom,
   ]);
 
   // Optimized streaming response handler
@@ -420,10 +450,26 @@ export default function Chatbot() {
     if (streamControllerRef.current) {
       streamControllerRef.current.abort();
       streamControllerRef.current = null;
+      // Clear the streaming safety timeout
+      if (streamTimeoutRef.current) {
+        clearTimeout(streamTimeoutRef.current);
+        streamTimeoutRef.current = null;
+      }
       // Also stop the UI streaming
       streaming.stopStreaming();
-      // Update the message to show stopped state
-      setMessages((prev) => prev.map(msg => msg.id === "bot-streaming" ? { ...msg, isTyping: false } : msg));
+      // Finalize the streaming placeholder: if no text arrived yet, drop the
+      // empty bubble entirely (otherwise it would show "Thinking..." forever,
+      // since that indicator is keyed off empty content, not isTyping).
+      setMessages((prev) => {
+        const streamingMsg = prev.find((msg) => msg.id === "bot-streaming");
+        if (!streamingMsg) return prev;
+
+        if (!streamingMsg.content || !streamingMsg.content.trim()) {
+          return prev.filter((msg) => msg.id !== "bot-streaming");
+        }
+
+        return prev.map((msg) => msg.id === "bot-streaming" ? { ...msg, isTyping: false } : msg);
+      });
     }
   }, [streaming]);
 
@@ -485,6 +531,22 @@ export default function Chatbot() {
     documentType?: string,
     docId?: string
   ): Promise<void> => {
+    // If a response is being streamed, abort it and let the new one through
+    if (streamControllerRef.current) {
+      streamControllerRef.current.abort();
+      streamControllerRef.current = null;
+      streaming.stopStreaming();
+      setMessages((prev) => {
+        const withoutStreaming = prev.filter((msg) => msg.id !== "bot-streaming");
+        const lastUserMessage = withoutStreaming.filter(msg => msg.sender === "user").pop();
+        return withoutStreaming.filter(msg => msg !== lastUserMessage);
+      });
+      if (streamTimeoutRef.current) {
+        clearTimeout(streamTimeoutRef.current);
+        streamTimeoutRef.current = null;
+      }
+    }
+
     setUiError(null);
     // Always update the refs, even if docId is undefined (for "All" queries).
     activeDocumentTypeRef.current = documentType;
@@ -492,6 +554,13 @@ export default function Chatbot() {
 
     // Use currentSessionId if available, otherwise use sessionId from URL.
     const activeSessionId = currentSessionId || sessionId;
+    if (activeSessionId && typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("chat-session-activity", {
+          detail: { sessionId: activeSessionId },
+        }),
+      );
+    }
 
     const timestamp = new Date().toLocaleTimeString([], {
       hour: "2-digit",
@@ -521,10 +590,19 @@ export default function Chatbot() {
     setMessages((prev) => [...prev, newUserMessage, streamingBotMessage]);
     setIsChatStarted(true);
 
-    // Set a timeout to stop typing indicator if streaming doesn't complete
-    const timeoutId = setTimeout(() => {
-      setMessages((prev) => prev.map(msg => msg.id === "bot-streaming" ? { ...msg, isTyping: false } : msg));
-    }, 60000); // 60 second timeout
+    // For voice: local timeout cleared in finally (voice is awaited).
+    // For streaming: timeout stored in ref, cleared by onComplete/onError callbacks.
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    if (voiceBlob) {
+      timeoutId = setTimeout(() => {
+        setMessages((prev) => prev.map(msg => msg.id === "bot-streaming" ? { ...msg, isTyping: false } : msg));
+      }, 60000); // 60 second timeout for voice
+    } else {
+      if (streamTimeoutRef.current) clearTimeout(streamTimeoutRef.current);
+      streamTimeoutRef.current = setTimeout(() => {
+        setMessages((prev) => prev.map(msg => msg.id === "bot-streaming" ? { ...msg, isTyping: false } : msg));
+      }, 60000); // 60 second timeout for streaming — cleared by onComplete/onError
+    }
 
     try {
       if (voiceBlob) {
@@ -553,34 +631,42 @@ export default function Chatbot() {
           return [...withoutLastUser, ...chatMessages];
         });
       } else {
-        // Abort any existing stream before starting a new one
-        if (streamControllerRef.current) {
-          streamControllerRef.current.abort();
-        }
-        // Use optimized streaming API for text messages
+        // Start optimized streaming for text messages (any prior stream was aborted above)
         streamControllerRef.current = handleStreamingResponse(activeSessionId, text, documentType, docId);
       }
     } catch (error: any) {
-      console.error("Error sending message:", error);
+      if (streamTimeoutRef.current) {
+        clearTimeout(streamTimeoutRef.current);
+        streamTimeoutRef.current = null;
+      }
       setMessages((prev) => {
         const withoutStreaming = prev.filter((msg) => msg.id !== "bot-streaming");
         const lastUserMessage = withoutStreaming.filter(msg => msg.sender === "user").pop();
         return withoutStreaming.filter(msg => msg !== lastUserMessage);
       });
       
-      // Handle voice-specific errors with better messages
-      if (voiceBlob) {
-        const errorMessage = error?.response?.status === 503 
-          ? "Voice transcription is temporarily unavailable. Please try again later or use text input."
-          : error?.response?.data?.message || "Failed to process voice message. Please try again.";
+      if (isTimeoutError(error)) {
+        setUiError("The request timed out. Our AI service may be busy — please try again.");
+      } else if (isNetworkError(error)) {
+        setUiError("Unable to reach the server. Check your internet connection.");
+      } else if (voiceBlob) {
+        const backendErrorMessage =
+          error?.response?.data?.result_message ||
+          error?.response?.data?.message ||
+          error?.response?.data?.error;
+        const errorMessage =
+          backendErrorMessage ||
+          (error?.response?.status === 503
+            ? "Voice transcription is temporarily unavailable. Please try again later or use text input."
+            : "Failed to process voice message. Please try again.");
         setUiError(errorMessage);
       } else {
         setUiError("Failed to send message. Please try again.");
       }
     } finally {
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId); // only clears the voice timeout
     }
-  }, [currentSessionId, sessionId, setMessages, setIsChatStarted, setCurrentSessionId, router, queryClient, handleStreamingResponse, sendMessageMutation]);
+  }, [currentSessionId, sessionId, setMessages, setIsChatStarted, setCurrentSessionId, router, queryClient, handleStreamingResponse, sendMessageMutation, streaming]);
 
   useEffect(() => {
     if (!isChatStarted) {
@@ -657,6 +743,13 @@ export default function Chatbot() {
               <div className="relative mx-auto mt-7 w-full max-w-[38rem]">
                 <ChatInput onSendMessage={handleSendMessage} isLoading={isBotTyping} onStop={handleStopStreaming} />
               </div>
+              <div
+                role="note"
+                data-disclaimer="true"
+                className="text-muted-foreground/70 mt-1 text-center text-[11px]"
+              >
+                DocBot can make mistakes. Check important info.
+              </div>
 
               {uiError && (
                 <div className="mx-auto mt-4 max-w-2xl rounded-xl border border-destructive/25 bg-destructive/10 px-4 py-2 text-sm text-destructive">
@@ -674,15 +767,18 @@ export default function Chatbot() {
             ref={messageListRef}
             direction="vertical"
             containerClassName="min-w-0 flex-1"
-            className="overscroll-contain"
+            className="h-full"
+            smoothWheel={false}
+            smooth={true}
           >
-            <div className="mx-auto w-full max-w-[40rem] space-y-4 px-3 py-4 sm:px-4 sm:py-5 md:px-5 md:py-6">
+            <div className="mx-auto w-full max-w-[74rem] space-y-4 px-3 py-4 sm:px-4 sm:py-5 md:px-5 md:py-6">
               {groupedMessages.map(({ user, bots }) => (
                 <React.Fragment key={user.id}>
                   <MessageCard
                     message={user}
                     hasDownloadPrivilege={hasDownloadPrivilege}
                     onEdit={handleEditMessage}
+                    isProcessing={isBotTyping}
                   />
                   {bots.map((botMessage) => (
                     <MessageCard
@@ -691,6 +787,7 @@ export default function Chatbot() {
                       hasDownloadPrivilege={hasDownloadPrivilege}
                       onSuggestionClick={(suggestion) => handleSendMessage(suggestion, undefined, undefined, activeDocumentTypeRef.current, activeDocIdRef.current)}
                       originalQuestion={user.content}
+                      isProcessing={isBotTyping}
                     />
                   ))}
                 </React.Fragment>
@@ -712,8 +809,8 @@ export default function Chatbot() {
             </div>
           )}
 
-          <div className="sticky bottom-0 z-10 border-t border-border/40 bg-gradient-to-t from-background via-background/95 to-transparent pt-3">
-            <div className="mx-auto w-full max-w-[42rem] px-2.5 pb-2.5 sm:px-4 md:px-5">
+          <div className="sticky bottom-0 z-10 border-t border-border/40 pt-1.5">
+            <div className="mx-auto w-full max-w-[42rem] px-2.5 pb-0 sm:px-4 md:px-5">
               {uiError && (
                 <div className="mb-2 rounded-xl border border-destructive/25 bg-destructive/10 px-4 py-2 text-sm text-destructive">
                   {uiError}
@@ -724,6 +821,13 @@ export default function Chatbot() {
                 isLoading={isBotTyping}
                 onStop={handleStopStreaming}
               />
+              <div
+                role="note"
+                data-disclaimer="true"
+                className="text-muted-foreground/70 mt-0.5 text-center text-[11px]"
+              >
+                DocBot can make mistakes. Check important info.
+              </div>
             </div>
           </div>
         </>

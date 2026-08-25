@@ -3,6 +3,7 @@ import Loading from "@/app/(main)/_document-management/(components)/loading";
 import PDFModal from "@/app/(main)/_document-management/(components)/pdf-modal";
 import { DocumentProps } from "@/types/document-type";
 import { MoreVertical } from "lucide-react";
+import Image from "next/image";
 
 import { useState } from "react";
 
@@ -39,7 +40,7 @@ export default function MobileDocumentCard({
             className="hover:cursor-pointer"
             disabled={disableViewFile}
           >
-            <img src="/PDFicon.svg" alt="PDF" width={20} height={28} sizes="auto" />
+            <Image src="/PDFicon.svg" alt="PDF" width={20} height={28} />
           </button>
           <div className="min-w-0">
             <p className="truncate text-sm font-medium">{title}</p>

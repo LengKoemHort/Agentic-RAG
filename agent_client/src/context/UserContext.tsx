@@ -47,7 +47,6 @@ export const UserProvider = ({ children }: UserProviderProps) => {
       setUser(null);
       setLoading(false);
       setError("No access token found");
-      console.log("[UserContext] No token found");
       return;
     }
 
@@ -58,16 +57,13 @@ export const UserProvider = ({ children }: UserProviderProps) => {
       if (data) {
         setUser(data);
         setError(null);
-        console.log("[UserContext] User loaded:", data.username, "Groups:", data.groups);
       } else {
         setUser(null);
         setError("Failed to fetch user data");
-        console.log("[UserContext] Failed to fetch user");
       }
     } catch (err: unknown) {
       setUser(null);
       setError(getErrorMessage(err));
-      console.log("[UserContext] Error fetching user:", getErrorMessage(err));
     } finally {
       setLoading(false);
     }

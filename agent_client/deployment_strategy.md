@@ -93,8 +93,8 @@ COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
 
 USER nextjs
-EXPOSE 3000
-ENV PORT 3000
+EXPOSE 3001
+ENV PORT 3001
 CMD ["node", "server.js"]
 ```
 *Note: You need to set `output: "standalone"` in `next.config.ts` for this to work perfectly.*
@@ -108,13 +108,13 @@ services:
     build: .
     restart: always
     ports:
-      - "3001:3000"
+      - "3001:3001"
   
   nextjs-2:
     build: .
     restart: always
     ports:
-      - "3002:3000"
+      - "3002:3001"
 
   load-balancer:
     image: nginx:alpine
@@ -133,8 +133,8 @@ events { worker_connections 1024; }
 
 http {
     upstream nextjs_upstream {
-        server nextjs-1:3000;
-        server nextjs-2:3000;
+        server nextjs-1:3001;
+        server nextjs-2:3001;
     }
 
     server {

@@ -1,15 +1,25 @@
 import { useEffect, useState } from "react";
 
-const useIsMobile = (breakpoint = 1024) => {
+const useIsMobile = (breakpoint = 768) => {
   const [isMobile, setIsMobile] = useState(false);
 
   useEffect(() => {
-    const checkMobile = () => setIsMobile(window.innerWidth < breakpoint);
+    if (typeof window === "undefined") return;
 
-    checkMobile(); // Check on mount
-    window.addEventListener("resize", checkMobile);
+    const mediaQuery = window.matchMedia(`(max-width: ${breakpoint - 1}px)`);
+    const handleChange = (event: MediaQueryListEvent | MediaQueryList) => {
+      setIsMobile(event.matches);
+    };
 
-    return () => window.removeEventListener("resize", checkMobile);
+    handleChange(mediaQuery);
+
+    if (typeof mediaQuery.addEventListener === "function") {
+      mediaQuery.addEventListener("change", handleChange);
+      return () => mediaQuery.removeEventListener("change", handleChange);
+    }
+
+    mediaQuery.addListener(handleChange);
+    return () => mediaQuery.removeListener(handleChange);
   }, [breakpoint]);
 
   return isMobile;

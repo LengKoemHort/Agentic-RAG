@@ -1,4 +1,5 @@
 import React from 'react';
+import Image from 'next/image';
 import { ReferenceItem } from '@/types/message-type';
 import ScrollArea from "@/components/ui/scroll-area";
 
@@ -22,14 +23,12 @@ export default function DocumentReferences({ references, fileName, onDocumentCli
   return (
     <div className="mt-4 space-y-2">
       <div className="flex items-center gap-2 mb-3">
-        <img
+        <Image
           alt="PDF"
-          loading="lazy"
-          width="24"
-          height="24"
+          width={24}
+          height={24}
           className="w-6 h-6"
           src="/PDFicon.svg"
-          style={{ color: 'transparent' }}
         />
         <h4 className="text-sm font-semibold text-base-content">References:</h4>
         {fileName && (

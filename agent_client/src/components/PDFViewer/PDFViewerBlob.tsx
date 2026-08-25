@@ -2,6 +2,7 @@
 
 import { X } from 'lucide-react';
 import { useEffect } from 'react';
+import { logger } from "@/lib/logger";
 
 interface PDFViewerProps {
     isOpen: boolean;
@@ -59,7 +60,7 @@ export default function PDFViewer({
                 return;
             }
         } catch (error) {
-            console.error('Error downloading PDF:', error);
+            logger.error('pdf', 'Error downloading PDF', error);
         }
     };
 

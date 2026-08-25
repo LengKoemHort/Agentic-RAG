@@ -1,24 +1,30 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useSmoothScroll } from "./useSmoothScroll";
 
 interface UseChatAutoScrollOptions {
   bottomOffset?: number;
-  instantBehavior?: ScrollBehavior;
-  smoothBehavior?: ScrollBehavior;
+  instantBehavior?: boolean;
   isStreaming?: boolean;
+  scrollDuration?: number;
 }
 
 export function useChatAutoScroll<T extends HTMLElement>({
   bottomOffset = 120,
-  instantBehavior = "auto",
-  smoothBehavior = "smooth",
+  instantBehavior = false,
   isStreaming = false,
+  scrollDuration = 800,
 }: UseChatAutoScrollOptions = {}) {
   const containerRef = useRef<T | null>(null);
   const frameRef = useRef<number | null>(null);
   const stickToBottomRef = useRef(true);
   const [isNearBottom, setIsNearBottom] = useState(true);
+
+  const { scrollTo, prefersReducedMotion } = useSmoothScroll({
+    duration: scrollDuration,
+    disableOnReducedMotion: true,
+  });
 
   const measureDistance = useCallback(() => {
     const element = containerRef.current;
@@ -27,8 +33,11 @@ export function useChatAutoScroll<T extends HTMLElement>({
       return true;
     }
 
+    // Handle both regular elements and custom ScrollArea components
+    const scrollElement = element.querySelector('.scroll-viewport') || element;
+    
     const distanceFromBottom =
-      element.scrollHeight - element.scrollTop - element.clientHeight;
+      scrollElement.scrollHeight - scrollElement.scrollTop - scrollElement.clientHeight;
     const nextIsNearBottom = distanceFromBottom <= bottomOffset;
 
     stickToBottomRef.current = nextIsNearBottom;
@@ -40,7 +49,7 @@ export function useChatAutoScroll<T extends HTMLElement>({
   }, [bottomOffset]);
 
   const scrollToBottom = useCallback(
-    (behavior: ScrollBehavior = smoothBehavior) => {
+    (instant: boolean = instantBehavior) => {
       const element = containerRef.current;
 
       if (!element) {
@@ -52,13 +61,25 @@ export function useChatAutoScroll<T extends HTMLElement>({
       }
 
       frameRef.current = window.requestAnimationFrame(() => {
-        element.scrollTo({
-          top: element.scrollHeight,
-          behavior,
-        });
+        // Handle both regular elements and custom ScrollArea components
+        const scrollElement = element.querySelector('.scroll-viewport') || element;
+        
+        if (instant || isStreaming || prefersReducedMotion) {
+          // Instant scroll for streaming, reduced motion, or when explicitly requested
+          scrollElement.scrollTo({
+            top: scrollElement.scrollHeight,
+            behavior: "auto",
+          });
+        } else {
+          // Smooth JavaScript-based scroll
+          scrollTo(scrollElement, {
+            y: scrollElement.scrollHeight,
+            duration: scrollDuration,
+          });
+        }
       });
     },
-    [smoothBehavior],
+    [instantBehavior, isStreaming, prefersReducedMotion, scrollTo, scrollDuration],
   );
 
   const maybeScrollToBottom = useCallback(() => {
@@ -66,8 +87,8 @@ export function useChatAutoScroll<T extends HTMLElement>({
       return;
     }
 
-    scrollToBottom(isStreaming ? instantBehavior : smoothBehavior);
-  }, [instantBehavior, isStreaming, scrollToBottom, smoothBehavior]);
+    scrollToBottom(isStreaming);
+  }, [isStreaming, scrollToBottom]);
 
   useEffect(() => {
     const element = containerRef.current;
@@ -76,15 +97,18 @@ export function useChatAutoScroll<T extends HTMLElement>({
       return;
     }
 
+    // Handle both regular elements and custom ScrollArea components
+    const scrollElement = element.querySelector('.scroll-viewport') || element;
+
     const handleScroll = () => {
       measureDistance();
     };
 
     measureDistance();
-    element.addEventListener("scroll", handleScroll, { passive: true });
+    scrollElement.addEventListener("scroll", handleScroll, { passive: true });
 
     return () => {
-      element.removeEventListener("scroll", handleScroll);
+      scrollElement.removeEventListener("scroll", handleScroll);
 
       if (frameRef.current !== null) {
         window.cancelAnimationFrame(frameRef.current);

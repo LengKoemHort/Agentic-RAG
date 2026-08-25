@@ -5,42 +5,9 @@ import axios, { AxiosError } from "axios";
 import { logger } from "@/lib/logger";
 import { validateResponse, ChatSessionSchema, ChatMessageSchema, StreamingEventSchema } from "@/lib/api-schemas";
 import { withRetry } from "@/lib/retry";
+import { extractSuggestions } from "@/lib/suggestion-utils";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL;
 import { is404Error, is401Error, isNetworkError, isConnectionError, isTimeoutError } from "@/lib/error-handler";
-
-function extractSuggestions(payload: any): string[] | undefined {
-  if (!payload || typeof payload !== 'object') return undefined;
-
-  const rawSuggestions =
-    payload.suggestions ??
-    payload.data?.suggestions ??
-    payload.body?.suggestions ??
-    payload.follow_up_questions ??
-    payload.data?.follow_up_questions ??
-    payload.body?.follow_up_questions ??
-    payload.followup_questions ??
-    payload.data?.followup_questions ??
-    payload.body?.followup_questions ??
-    payload.followUpQuestions;
-
-  if (!Array.isArray(rawSuggestions)) {
-    return undefined;
-  }
-
-  const normalized = rawSuggestions
-    .map((item: any) => {
-      if (typeof item === 'string') return item.trim();
-      if (item && typeof item === 'object') {
-        const candidate = item.question ?? item.text ?? item.title;
-        return typeof candidate === 'string' ? candidate.trim() : '';
-      }
-      return '';
-    })
-    .filter((text: string) => text.length > 0);
-
-  return normalized.length > 0 ? normalized : undefined;
-}
 
 function normalizeFinalStreamingPayload(event: any): any {
   if (!event || typeof event !== "object") {
@@ -59,32 +26,6 @@ function normalizeFinalStreamingPayload(event: any): any {
   };
 }
 
-function isLikelyFetchNetworkError(error: unknown): boolean {
-  if (!(error instanceof Error)) {
-    return false;
-  }
-
-  const message = error.message.toLowerCase();
-  return (
-    message.includes("failed to fetch") ||
-    message.includes("networkerror") ||
-    message.includes("load failed")
-  );
-}
-
-function shouldAllowQueryTokenFallback(apiBaseUrl: string): boolean {
-  if (process.env.NODE_ENV === "production") {
-    return false;
-  }
-
-  try {
-    const { hostname } = new URL(apiBaseUrl);
-    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0";
-  } catch {
-    return false;
-  }
-}
-
 // Helper function to refresh access token
 async function refreshAccessToken(): Promise<string | null> {
   try {
@@ -94,7 +35,7 @@ async function refreshAccessToken(): Promise<string | null> {
       return null;
     }
 
-    const refreshRes = await axios.post(`${API_BASE_URL}/api/refresh/`, {
+    const refreshRes = await axios.post(`/api/refresh/`, {
       refresh_token: refreshToken,
     });
 
@@ -191,11 +132,11 @@ export async function askBot(
           question: message,
           input_type: "text",
         };
-        if (documentType) {
-          payload.document_type = documentType;
-        }
         if (docId) {
           payload.doc_id = docId;
+        } else if (documentType) {
+          payload.file_type = documentType;
+          payload.document_type = documentType;
         }
         const res = await API.post(url, payload, config);
         return res.data;
@@ -262,34 +203,23 @@ export function streamBotResponse(
   // Async initialization to handle token refresh
   const initStream = async () => {
     try {
-      if (!API_BASE_URL) {
-        const missingBaseUrlError = new Error("NEXT_PUBLIC_API_BASE_URL is not configured");
-        await fallbackToNonStreaming(missingBaseUrlError);
-        return;
-      }
-
       // Build query parameters for the streaming endpoint
       const params = new URLSearchParams();
       params.append('question', message);
       if (sessionId) {
         params.append('session_id', sessionId);
       }
-      if (documentType) {
-        params.append('file_type', documentType);
-      }
       if (docId) {
         params.append('doc_id', docId);
+      } else if (documentType) {
+        params.append('file_type', documentType);
       }
 
-      const streamBaseUrl = `${API_BASE_URL}/api/chats/stream/`;
-      const allowQueryTokenFallback = shouldAllowQueryTokenFallback(API_BASE_URL);
-      const buildStreamUrl = (authToken: string, useQueryTokenTransport: boolean): string => {
+      // Use relative URL so the request goes through the Next.js proxy rewrites (/api/* -> backend),
+      // avoiding CORS issues with direct cross-origin fetch() to the backend port.
+      const buildStreamUrl = (): string => {
         const requestParams = new URLSearchParams(params.toString());
-        if (useQueryTokenTransport) {
-          // Local/dev fallback for servers that reject CORS preflight on Authorization headers.
-          requestParams.append("token", authToken);
-        }
-        return `${streamBaseUrl}?${requestParams.toString()}`;
+        return `/api/chats/stream/?${requestParams.toString()}`;
       };
 
       // Get valid token (refreshes if expired)
@@ -308,18 +238,14 @@ export function streamBotResponse(
       const MAX_RETRIES = 1;
 
       const startStreaming = async (
-        authToken: string,
-        useQueryTokenTransport: boolean = false
+        authToken: string
       ): Promise<void> => {
         try {
-          const url = buildStreamUrl(authToken, useQueryTokenTransport);
+          const url = buildStreamUrl();
           const headers: Record<string, string> = {
             Accept: "text/event-stream",
+            Authorization: `Bearer ${authToken}`,
           };
-
-          if (!useQueryTokenTransport) {
-            headers.Authorization = `Bearer ${authToken}`; // Preferred secure path
-          }
 
           // Use fetch API instead of EventSource for better control and header support
           const response = await fetch(url, {
@@ -335,7 +261,7 @@ export function streamBotResponse(
             retryCount++;
             const newToken = await refreshAccessToken();
             if (newToken) {
-              return startStreaming(newToken, useQueryTokenTransport);
+              return startStreaming(newToken);
             } else {
               throw new Error('Failed to refresh authentication token');
             }
@@ -352,12 +278,23 @@ export function streamBotResponse(
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
+          let completionCalled = false;
 
           // Read the stream
           while (true) {
             const { done, value } = await reader.read();
 
             if (done) {
+              // Fallback: if stream ended without explicit completion and we received data, call onComplete
+              if (!completionCalled && fullResponse) {
+                logger.info('chat', 'Stream ended without explicit completion event, using received data');
+                onComplete?.({
+                  type: 'answer',
+                  data: { text: fullResponse },
+                  is_partial: false,
+                });
+                completionCalled = true;
+              }
               break;
             }
 
@@ -383,6 +320,8 @@ export function streamBotResponse(
                     event = data;
                   }
 
+                  logger.info('chat', `Received streaming event type: ${event.type}, is_partial: ${event.is_partial}`);
+
                   const normalizedSuggestions = extractSuggestions(event);
                   if (normalizedSuggestions) {
                     event = {
@@ -398,6 +337,7 @@ export function streamBotResponse(
                       onChunk?.(event.data.text);
                     } else {
                       // Final completion with full_answer and document_references
+                      logger.info('chat', 'Processing final completion event');
                       const completionPayload = normalizeFinalStreamingPayload(event);
                       const completionSuggestions = extractSuggestions(completionPayload);
                       onComplete?.(
@@ -405,17 +345,27 @@ export function streamBotResponse(
                           ? { ...completionPayload, suggestions: completionSuggestions }
                           : completionPayload
                       );
+                      completionCalled = true;
                     }
                   } else if (event.type === 'status') {
                     // Status updates (could be used for progress indicators)
                     logger.info('chat', `Streaming status: ${event.message}`);
                   } else if (event.type === 'error') {
+                    logger.error('chat', `Streaming error: ${event.message}`, new Error(event.message));
                     onError?.(new Error(event.message));
                     controller?.abort();
                     return;
                   } else if (event.type === 'done') {
-                    logger.info('chat', 'Streaming done');
-                    // Note: onComplete already called with full data
+                    logger.info('chat', 'Received done event');
+                    if (!completionCalled && fullResponse) {
+                        logger.warn('chat', 'Done event received but completion not called, triggering fallback');
+                        onComplete?.({
+                          type: 'answer',
+                          data: { text: fullResponse },
+                          is_partial: false,
+                        });
+                        completionCalled = true;
+                    }
                     return;
                   }
                 } catch (parseError) {
@@ -428,29 +378,17 @@ export function streamBotResponse(
         } catch (error: any) {
           if (error.name === 'AbortError') {
             logger.info('chat', 'Streaming aborted');
-          } else {
-            if (
-              !useQueryTokenTransport &&
-              allowQueryTokenFallback &&
-              isLikelyFetchNetworkError(error)
-            ) {
-              logger.warn(
-                'chat',
-                'Streaming header transport failed; retrying with query-token fallback in local/dev',
-                error
-              );
-              return startStreaming(authToken, true);
-            }
-
-            const fallbackSuccess = await fallbackToNonStreaming(error);
-            if (fallbackSuccess) {
-              logger.warn('chat', 'Streaming failed; recovered with non-streaming fallback');
-              return;
-            }
-
-            logger.error('chat', 'Streaming failed and fallback also failed', error);
-            onError?.(error);
+            return;
           }
+
+          const fallbackSuccess = await fallbackToNonStreaming(error);
+          if (fallbackSuccess) {
+            logger.warn('chat', 'Streaming failed; recovered with non-streaming fallback');
+            return;
+          }
+
+          logger.error('chat', 'Streaming failed and fallback also failed', error);
+          onError?.(error);
         }
       };
 

@@ -6,6 +6,7 @@ import { useUser } from "@/context/UserContext";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { getProfile, updateProfile, updateAvatar } from "@/services/users/user.service";
 import { Camera, Save, ArrowLeft, Loader2, X, Eye, Upload } from "lucide-react";
+import Image from "next/image";
 
 export default function ProfilePage() {
   const router = useRouter();
@@ -87,7 +88,7 @@ export default function ProfilePage() {
 
   const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "";
   const avatarUrl = displayUser?.avatar
-    ? (displayUser.avatar.startsWith("http") ? displayUser.avatar : `${API_BASE_URL}${displayUser.avatar}`)
+    ? (displayUser.avatar.startsWith("http") || displayUser.avatar.startsWith("/") ? displayUser.avatar : `${API_BASE_URL}${displayUser.avatar}`)
     : null;
 
   return (
@@ -115,9 +116,12 @@ export default function ProfilePage() {
                   onClick={handleAvatarClick}
                 >
                   {avatarUrl ? (
-                    <img
+                    <Image
                       src={avatarUrl}
                       alt="Avatar"
+                      width={96}
+                      height={96}
+                      unoptimized
                       className="w-full h-full rounded-full object-cover"
                     />
                   ) : (
@@ -294,9 +298,12 @@ export default function ProfilePage() {
 
             {/* Avatar Image */}
             <div className="p-6 flex justify-center">
-              <img
+              <Image
                 src={avatarUrl}
                 alt="Avatar"
+                width={256}
+                height={256}
+                unoptimized
                 className="w-64 h-64 rounded-full object-cover border-4 border-gray-200 dark:border-gray-700"
               />
             </div>

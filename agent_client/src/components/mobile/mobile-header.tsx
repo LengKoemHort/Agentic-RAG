@@ -31,6 +31,7 @@ export default function MobileHeader({
         sizes="48px"
         src="/amk_logo.svg"
         alt="amk-logo"
+        loading="eager"
         className="h-auto w-12"
       />
 

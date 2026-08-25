@@ -18,11 +18,17 @@ import Image from "next/image";
 import React, { useState, useMemo, useEffect, memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkBreaks from "remark-breaks";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 
 import ScrollArea from "@/components/ui/scroll-area";
 import { useUser } from "@/context/UserContext";
 import { useAudioPlayer, formatAudioTime } from "@/hooks/useAudioPlayer";
 import { getContentLanguage, getKhmerFontClass } from "@/lib/language";
+import { sanitizeHtml, stripScriptTags } from "@/lib/sanitize";
+import { submitFeedback } from "@/services/chats/feedback.service";
+import { logger } from "@/lib/logger";
 
 interface MessageCardProps {
   message: ChatMessage;
@@ -30,7 +36,10 @@ interface MessageCardProps {
   onSuggestionClick?: (suggestion: string) => void;
   onEdit?: (newText: string, messageId: string) => void;
   originalQuestion?: string;
+  isProcessing?: boolean;
 }
+
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "";
 
 function stripDocumentPrefix(text: string): string {
   if (!text) return text;
@@ -39,6 +48,71 @@ function stripDocumentPrefix(text: string): string {
   const match = text.trim().match(regex);
   return match ? match[2].trim() : text;
 }
+
+const resolveMediaUrl = (rawUrl?: string | null): string | null => {
+  if (!rawUrl) return null;
+  const url = String(rawUrl).trim();
+  if (!url) return null;
+
+  if (/^https?:\/\//i.test(url)) return url;
+  if (url.startsWith("//")) return `https:${url}`;
+
+  if (url.startsWith("/")) return url;
+  const base = API_BASE_URL || (typeof window !== "undefined" ? window.location.origin : "");
+  if (!base) return url;
+
+  try {
+    return new URL(url, base).toString();
+  } catch {
+    return url;
+  }
+};
+
+const decodeHtmlEntities = (text: string): string => {
+  const entities: Record<string, string> = {
+    "&lt;": "<",
+    "&gt;": ">",
+    "&amp;": "&",
+    "&quot;": '"',
+    "&#x27;": "'",
+    "&#39;": "'",
+    "&excl;": "!",
+    "&lsqb;": "[",
+    "&rsqb;": "]",
+    "&lpar;": "(",
+    "&rpar;": ")",
+  };
+  return text.replace(/&[a-z#]+;/gi, (match) => entities[match] || match);
+};
+
+const extractImageSrcFromHtml = (html?: string | null): string | null => {
+  if (!html) return null;
+  const decodedHtml = decodeHtmlEntities(String(html));
+  const match = decodedHtml.match(/<img[^>]+src=["']([^"']+)["']/i);
+  return match?.[1] ?? null;
+};
+
+const resolveReferenceImageUrl = (docRef: {
+  html?: string;
+}): string | null => {
+  return resolveMediaUrl(extractImageSrcFromHtml(docRef.html));
+};
+
+const normalizeHtmlImageSources = (html: string): string => {
+  if (!html) return html;
+
+  return html.replace(
+    /<img\b([^>]*?)\bsrc=(["'])([^"']+)\2([^>]*)>/gi,
+    (_full, before: string, quote: string, src: string, after: string) => {
+      const resolvedSrc = resolveMediaUrl(src) ?? src;
+      const escapedSrc = resolvedSrc
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+      return `<img${before}src=${quote}${escapedSrc}${quote}${after}>`;
+    }
+  );
+};
 
 function arePropsEqual(prevProps: MessageCardProps, nextProps: MessageCardProps): boolean {
   const prev = prevProps.message;
@@ -59,6 +133,7 @@ function arePropsEqual(prevProps: MessageCardProps, nextProps: MessageCardProps)
   if (prevRefs && nextRefs) {
     for (let i = 0; i < prevRefs.length; i++) {
       if (prevRefs[i].doc_id !== nextRefs[i].doc_id) return false;
+      if (prevRefs[i].html !== nextRefs[i].html) return false;
     }
   }
   
@@ -70,7 +145,9 @@ function arePropsEqual(prevProps: MessageCardProps, nextProps: MessageCardProps)
       if (prevSuggestions[i] !== nextSuggestions[i]) return false;
     }
   }
-  
+
+  if (prevProps.isProcessing !== nextProps.isProcessing) return false;
+
   return true;
 }
 
@@ -137,51 +214,501 @@ const normalizeContent = (content: unknown): string => {
 
 const normalizeListMarkersForDisplay = (text: string): string => {
   if (!text) return text;
-  return text
-    .replace(/^(\s*)(?:[-+*]\s+)+/gm, "$1- ")
-    .replace(/^(\s*)[\u2022\u25E6\u25AA](\s+)/gm, "$1- ");
+  const normalized = text
+    .replace(/^(\s*)[-*+]\s+[-*+]\s+/gm, "$1- ")
+    .replace(/^(\s*)[\u2022\u25E6\u25AA](\s+)/gm, "$1- ")
+    .replace(/^(\s*)-\s*\*(\s+)/gm, "$1- ")
+    .replace(/^(\s*)\*\s+/gm, "$1- ")
+    .replace(/^(\s*)\*(?!\*)(\S)/gm, "$1- $2")
+    .replace(/^(\s*)-\s+/gm, "$1- ");
+
+  const lines = normalized.split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const startsMarkdown = /^\s*(?:[-*+]\s+|\d+\.\s+|#{1,6}\s+|>|`{3,}|!?\[|\|)/.test(line);
+    if (startsMarkdown || line.trim() === "") {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    const prev = out.length > 0 ? out[out.length - 1] : "";
+    const canPromote = prev.trim() === "" || /[:៖]\s*$/.test(prev.trim());
+    if (!canPromote) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    let j = i;
+    const block: string[] = [];
+    while (j < lines.length) {
+      const cur = lines[j];
+      if (
+        cur.trim() === "" ||
+        /^\s*(?:[-*+]\s+|\d+\.\s+|#{1,6}\s+|>|`{3,}|!?\[|\|)/.test(cur)
+      ) {
+        break;
+      }
+      block.push(cur);
+      j += 1;
+    }
+
+    if (block.length >= 2 && block.length <= 8) {
+      out.push(...block.map((b) => `- ${b.trim()}`));
+      i = j;
+      continue;
+    }
+
+    out.push(line);
+    i += 1;
+  }
+
+  const withBlankLines: string[] = [];
+  for (let k = 0; k < out.length; k++) {
+    const line = out[k];
+    const isListItem = /^\s*(?:-|\d+\.)\s+/.test(line);
+    if (isListItem && withBlankLines.length > 0) {
+      const prev = withBlankLines[withBlankLines.length - 1];
+      const prevIsListItem = /^\s*(?:-|\d+\.)\s+/.test(prev);
+      const prevIsBlank = prev.trim() === "";
+      if (!prevIsListItem && !prevIsBlank) {
+        withBlankLines.push("");
+      }
+    }
+    withBlankLines.push(line);
+  }
+
+  return withBlankLines.join("\n");
+};
+
+const WORD_DOC_BULLET_TAB = /^([?\uFFFD\u2022\u25E6\u25AA\u25CF\u00B7\u00BB\u2013\u2014\u2043\u204C\u204D\u2219-])\t+(.*)$/;
+const WORD_DOC_BULLET_SPACE = /^([\uFFFD\u2022\u25E6\u25AA\u25CF\u00B7\u00BB\u2013\u2014\u2043\u204C\u204D\u2219]) +(.*)$/;
+
+const matchWordDocBullet = (line: string) =>
+  line.match(WORD_DOC_BULLET_TAB) || line.match(WORD_DOC_BULLET_SPACE);
+
+const normalizeWordDocBullets = (text: string): string => {
+  if (!text) return text;
+  const lines = text.split("\n");
+
+  const markerOrder: string[] = [];
+  for (const line of lines) {
+    const m = matchWordDocBullet(line);
+    if (m && !markerOrder.includes(m[1])) markerOrder.push(m[1]);
+  }
+  if (markerOrder.length === 0) return text;
+
+  const levelOf: Record<string, number> = {};
+  markerOrder.forEach((c, idx) => { levelOf[c] = Math.min(idx, 2); });
+
+  const out = lines.map((line) => {
+    const m = matchWordDocBullet(line);
+    if (!m) return line;
+    const indent = "    ".repeat(levelOf[m[1]] ?? 0);
+    return `${indent}- ${m[2]}`;
+  });
+
+  return out.join("\n");
+};
+
+const autoIndentFlatSubLists = (text: string): string => {
+  if (!text) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let indentMode = false;
+  const SHORT_ITEM_MAX = 60;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (line.trim() === "") {
+      indentMode = false;
+      out.push(line);
+      continue;
+    }
+
+    const m = line.match(/^-\s+(.*)$/);
+    if (!m) {
+      indentMode = false;
+      out.push(line);
+      continue;
+    }
+
+    const content = m[1].trim();
+    const endsWithColon = /[:៖][\s។៕]*$/.test(content);
+    const startsWithBold = /^\*\*/.test(content);
+    const isShort = content.length <= SHORT_ITEM_MAX;
+
+    if (indentMode && !startsWithBold && isShort) {
+      out.push("    " + line);
+      continue;
+    }
+
+    out.push(line);
+    indentMode = endsWithColon;
+  }
+
+  return out.join("\n");
 };
 
 const normalizeHeadingMarkers = (text: string): string => {
   if (!text) return text;
-  return text.replace(/^\s*\*{2,}\s*(.+?)\s*\*{2,}\s*$/gm, "### $1");
+
+  const splitInlineImageBetweenBold = (line: string): string => {
+    const trimmed = line.trim();
+    const match = trimmed.match(
+      /^(\*{2,}[^*\n]+?\*{2,})\s+(!\[[^\]]*\]\([^)]+\))\s+(\*{2,}[^*\n]+?\*{2,})$/
+    );
+    if (!match) return line;
+    return `${match[1]}\n\n${match[2]}\n\n${match[3]}`;
+  };
+
+  const normalizeMalformedStrongRuns = (line: string): string => {
+    // Convert malformed markers like ****Title**** to **Title**
+    return line.replace(
+      /(^|[^\*])\*{4,}([^\n*][^\n]*?[^\n*])\*{4,}(?=[^\*]|$)/g,
+      "$1**$2**"
+    );
+  };
+
+  const promoteStandaloneBoldToHeading = (line: string): string => {
+    const trimmed = line.trim();
+    const match = trimmed.match(/^\*\*(.+)\*\*$/);
+    if (!match) return line;
+
+    const headingText = match[1].trim();
+    if (!headingText || headingText.includes("**")) {
+      return line;
+    }
+
+    return `### ${headingText}`;
+  };
+
+  const normalizedLines = text
+    .replace(/\*\*\s*\/\s*\*\*/g, "/")
+    .replace(/\*\*([^*\n(]+?)[ \t]*\(\*\*/g, "**$1** (")
+    .split("\n")
+    .map(normalizeMalformedStrongRuns)
+    .flatMap((line) => splitInlineImageBetweenBold(line).split("\n"))
+    .map(promoteStandaloneBoldToHeading);
+
+  return normalizedLines
+    .join("\n")
+    .replace(/([^\n])(#{1,6}\s+)/g, "$1\n\n$2")
+    .replace(/^\s*#{1,6}\s*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+};
+
+const isMarkdownTableLine = (line: string): boolean => {
+  return /^\s*\|(?:.*\|)+\s*$/.test(line.trimEnd());
+};
+
+const isMarkdownTableSeparator = (line: string): boolean => {
+  if (!isMarkdownTableLine(line)) return false;
+
+  const cells = line
+    .trim()
+    .replace(/^\||\|$/g, "")
+    .split("|")
+    .map((cell) => cell.trim())
+    .filter(Boolean);
+
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+};
+
+const parseMarkdownTableCells = (line: string): string[] => {
+  return line
+    .trim()
+    .replace(/^\||\|$/g, "")
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.trim());
+};
+
+const normalizeMarkdownTableRow = (cells: string[]): string => {
+  return `| ${cells.map((cell) => cell.trim()).join(" | ")} |`;
+};
+
+const countMeaningfulTableCells = (cells: string[]): number => {
+  return cells.filter((cell) => cell.replace(/\*/g, "").trim().length > 0).length;
+};
+
+const repairMalformedTableBlock = (tableBlock: string[]): string[] => {
+  if (tableBlock.length < 3 || !isMarkdownTableSeparator(tableBlock[1])) {
+    return tableBlock;
+  }
+
+  const firstRowCells = parseMarkdownTableCells(tableBlock[0]);
+  const promotedHeaderCells = parseMarkdownTableCells(tableBlock[2]);
+  const firstRowNonEmpty = countMeaningfulTableCells(firstRowCells);
+  const promotedHeaderNonEmpty = countMeaningfulTableCells(promotedHeaderCells);
+
+  // Some extracted DOCX tables include a merged title row first, then separator,
+  // then the actual header row. Promote the actual header for cleaner rendering.
+  const looksLikeMergedTitleRow =
+    firstRowNonEmpty <= 1 &&
+    promotedHeaderNonEmpty >= 2 &&
+    !isMarkdownTableSeparator(tableBlock[2]);
+
+  if (!looksLikeMergedTitleRow) {
+    return tableBlock;
+  }
+
+  const titleText = firstRowCells.find((cell) => cell.replace(/\*/g, "").trim())?.trim() || "";
+  const headerRow = normalizeMarkdownTableRow(promotedHeaderCells);
+  const separatorRow = normalizeMarkdownTableRow(promotedHeaderCells.map(() => "---"));
+  const remainingRows = tableBlock.slice(3);
+
+  const repairedTable = [headerRow, separatorRow, ...remainingRows];
+  if (!titleText) {
+    return repairedTable;
+  }
+
+  return [titleText, "", ...repairedTable];
+};
+
+const normalizeMarkdownTableHeaders = (text: string): string => {
+  if (!text || !text.includes("|")) return text;
+
+  const lines = text.split("\n");
+  const normalizedLines: string[] = [];
+
+  for (let index = 0; index < lines.length;) {
+    if (!isMarkdownTableLine(lines[index])) {
+      normalizedLines.push(lines[index]);
+      index += 1;
+      continue;
+    }
+
+    const tableBlock: string[] = [];
+    while (index < lines.length && isMarkdownTableLine(lines[index])) {
+      tableBlock.push(lines[index]);
+      index += 1;
+    }
+
+    if (
+      tableBlock.length >= 2 &&
+      isMarkdownTableSeparator(tableBlock[0]) &&
+      !isMarkdownTableSeparator(tableBlock[1])
+    ) {
+      [tableBlock[0], tableBlock[1]] = [tableBlock[1], tableBlock[0]];
+    }
+
+    normalizedLines.push(...repairMalformedTableBlock(tableBlock));
+  }
+
+  return normalizedLines.join("\n");
+};
+
+const normalizeTableCellBullets = (text: string): string => {
+  if (!text || !text.includes("|")) return text;
+  const lines = text.split("\n");
+  const out = lines.map((line) => {
+    if (!isMarkdownTableLine(line) || isMarkdownTableSeparator(line)) return line;
+    const cells = line.split("|");
+    const lastIdx = cells.length - 1;
+    const processed = cells.map((cell, idx) => {
+      if (idx === 0 || idx === lastIdx) return cell;
+      return cell
+        .replace(/^(\s*)\*(?!\*)\s+/, "$1• ")
+        .replace(/\s+\*(?!\*)\s+/g, "<br />• ")
+        .replace(/\s{2,}\*\*/g, "<br />**")
+        .replace(/((?:<br \/>)?• )\*\*([^*<]+)\*\*(?=\s*(?:<br|$))/g, "$1$2");
+    });
+    return processed.join("|");
+  });
+  return out.join("\n");
+};
+
+const extractNodeText = (node: React.ReactNode): string => {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join("");
+
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
+  }
+
+  return "";
+};
+
+const getTableRows = (children: React.ReactNode): React.ReactElement[] => {
+  const bodyRows: React.ReactElement[] = [];
+  const fallbackRows: React.ReactElement[] = [];
+
+  React.Children.forEach(children, (section) => {
+    if (!React.isValidElement<{ children?: React.ReactNode }>(section)) return;
+
+    const rows = React.Children.toArray(section.props.children).filter((row): row is React.ReactElement => React.isValidElement(row));
+
+    if (section.type === "tbody") {
+      bodyRows.push(...rows);
+    } else {
+      fallbackRows.push(...rows);
+    }
+  });
+
+  return bodyRows.length > 0 ? bodyRows : fallbackRows;
+};
+
+const hasCompactFirstColumn = (children: React.ReactNode): boolean => {
+  const firstColumnValues = getTableRows(children)
+    .map((row) => {
+      const cells = React.Children.toArray((row.props as { children?: React.ReactNode }).children);
+      return extractNodeText(cells[0] ?? "").replace(/\s+/g, " ").trim();
+    })
+    .filter(Boolean);
+
+  if (firstColumnValues.length === 0) return false;
+
+  const compactValueCount = firstColumnValues.filter(
+    (value) => /^[\d.\-\sIVXivx១២៣៤៥៦៧៨៩០]+$/.test(value) || value.length <= 8
+  ).length;
+
+  return compactValueCount / firstColumnValues.length >= 0.75;
+};
+
+const normalizeTableCellText = (text: string): string => {
+  if (!text) return text;
+
+  return text
+    .replace(/\r\n?/g, "\n")
+    .replace(/\u00a0/g, " ")
+    .replace(/([0-9០-៩])\s*\n\s*([0-9០-៩])/g, "$1$2")
+    .replace(/^\s*\*(?!\*)\s+/, "\n• ")
+    .replace(/\s+\*(?!\*)\s+/g, "\n• ")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trimEnd();
+};
+
+const renderTableCellChildren = (children: React.ReactNode): React.ReactNode => {
+  return React.Children.toArray(children).map((child) => {
+    if (typeof child === "string") {
+      return normalizeTableCellText(child);
+    }
+
+    if (typeof child === "number") {
+      return child;
+    }
+
+    if (React.isValidElement<{ children?: React.ReactNode }>(child)) {
+      return React.cloneElement(child, {
+        ...(child.props ?? {}),
+        children: renderTableCellChildren(child.props.children),
+      });
+    }
+
+    return child;
+  });
+};
+
+const stripTableInlineStyles = (html: string): string => {
+  if (!html) return html;
+  return html.replace(/(<(?:table|thead|tbody|tfoot|tr|th|td)\b[^>]*?)\s+style="[^"]*"/gi, "$1");
+};
+
+const preserveTableCellLineBreaks = (html: string): string => {
+  if (!html) return html;
+
+  return html.replace(
+    /<(td|th)\b([^>]*)>([\s\S]*?)<\/\1>/gi,
+    (full: string, tag: string, attrs: string, inner: string) => {
+      if (!inner) return full;
+      // If the cell already contains block/html layout tags, keep it unchanged.
+      if (/<\/?(?:p|div|ul|ol|li|table|tr|td|th|br)\b/i.test(inner)) return full;
+
+      const normalized = normalizeTableCellText(inner);
+      if (!normalized.includes("\n")) {
+        return `<${tag}${attrs}>${normalized}</${tag}>`;
+      }
+      const withBreaks = normalized.split("\n").join("<br />");
+      return `<${tag}${attrs}>${withBreaks}</${tag}>`;
+    }
+  );
+};
+
+const containsRenderedTable = (text: string): boolean => {
+  if (!text) return false;
+  const decodedText = decodeHtmlEntities(text);
+  return /<table[\s>]/i.test(decodedText) || /(?:^|\n)\|.+\|(?:\n|$)/m.test(decodedText);
+};
+
+const containsMarkdownSyntax = (text: string): boolean => {
+  if (!text) return false;
+  return /(?:^|\n)\s*(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+|!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|\*{2,}[^*\n]+\*{2,}|`[^`\n]+`)/m.test(
+    text
+  );
 };
 
 const processContent = (content: unknown) => {
   const safeContent = normalizeContent(content);
-  const contentLanguage = getContentLanguage(safeContent);
-  const khmerFontClass = getKhmerFontClass(safeContent);
+  const decodedContent = decodeHtmlEntities(safeContent);
+  const noScriptContent = stripScriptTags(decodedContent);
+  const listNormalizedContent = autoIndentFlatSubLists(
+    normalizeListMarkersForDisplay(
+      normalizeWordDocBullets(noScriptContent.replace(/\*\*\s*\/\s*\*\*/g, "/"))
+    )
+  );
+  const contentLanguage = getContentLanguage(noScriptContent);
+  const khmerFontClass = getKhmerFontClass(noScriptContent);
 
-  if (safeContent.includes('<table') || safeContent.includes('<ul') || safeContent.includes('<ol') || 
-      safeContent.includes('<strong>') || safeContent.includes('<h1') || safeContent.includes('<h2')) {
+  const containsHtmlTable = /<table[\s>]/i.test(listNormalizedContent);
+  const containsHtmlList = /<[uo]l[\s>]/i.test(listNormalizedContent);
+  const containsHtmlImage = /<img[\s>]/i.test(listNormalizedContent);
+  const containsHtmlTags = containsHtmlTable || containsHtmlList || containsHtmlImage;
+  const shouldRenderAsRawHtml = containsHtmlTags && !containsMarkdownSyntax(listNormalizedContent);
+
+  if (shouldRenderAsRawHtml) {
+    const htmlContent = preserveTableCellLineBreaks(
+      stripTableInlineStyles(normalizeHtmlImageSources(listNormalizedContent))
+    );
+
     return (
-      <ScrollArea
-        direction="horizontal"
-        containerClassName="max-w-full"
-        className={`formatted-html-content pb-2 ${khmerFontClass}`}
-        lang={contentLanguage}
-      >
-        <div lang={contentLanguage} dangerouslySetInnerHTML={{ __html: safeContent }} />
-      </ScrollArea>
+      <div className="chat-table-shell my-4 w-full max-w-full overflow-x-auto overflow-y-hidden rounded-2xl border border-gray-200/60 shadow-lg backdrop-blur-sm dark:border-gray-700/60">
+        <div
+          lang={contentLanguage}
+          className={`formatted-html-content chat-rich-table-content ${khmerFontClass}`}
+          dangerouslySetInnerHTML={{ __html: sanitizeHtml(htmlContent) }}
+        />
+      </div>
     );
   }
 
-  const decodedContent = safeContent
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#x27;/g, "'");
-
-  const normalizedContent = normalizeHeadingMarkers(
-    normalizeListMarkersForDisplay(decodedContent)
-  );
+  const skipHeadingNormalization = /(?:^|\n)\|.+\|(?:\n|$)/m.test(noScriptContent);
+  const headingNormalizedContent = skipHeadingNormalization
+    ? listNormalizedContent
+    : normalizeHeadingMarkers(listNormalizedContent);
+  const normalizedContent = normalizeTableCellBullets(normalizeMarkdownTableHeaders(headingNormalizedContent));
 
   return (
     <div className={`markdown-content ${khmerFontClass}`} lang={contentLanguage}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkBreaks]}
+        rehypePlugins={[rehypeRaw, [rehypeSanitize, defaultSchema]]}
         components={{
+          h1: ({ ...props }) => (
+            <h1 {...props} className="text-primary text-xl font-bold leading-tight mt-4 mb-2" />
+          ),
+          h2: ({ ...props }) => (
+            <h2 {...props} className="text-primary text-lg font-bold leading-tight mt-4 mb-2" />
+          ),
+          h3: ({ ...props }) => (
+            <h3 {...props} className="text-primary text-base font-bold leading-tight mt-3 mb-2" />
+          ),
+          h4: ({ ...props }) => (
+            <h4 {...props} className="text-primary text-sm font-bold leading-tight mt-3 mb-2" />
+          ),
+          h5: ({ ...props }) => (
+            <h5 {...props} className="text-primary text-sm font-semibold leading-tight mt-3 mb-1.5" />
+          ),
+          h6: ({ ...props }) => (
+            <h6 {...props} className="text-primary text-sm font-semibold leading-tight mt-2.5 mb-1.5" />
+          ),
           a: ({ ...props }) => (
             <a
               {...props}
@@ -191,57 +718,53 @@ const processContent = (content: unknown) => {
             />
           ),
           img: ({ src, alt, ...props }) => {
-            if (!src) return null;
-            return <img src={src} alt={alt || ''} {...props} className="max-w-full h-auto rounded-lg shadow-sm" />;
+            const resolvedSrc = resolveMediaUrl(src);
+            if (!resolvedSrc) return null;
+            // next/image needs known width/height or a fixed-size `fill` parent; these are
+            // arbitrary images embedded in markdown/LLM output with unknown dimensions, sized
+            // by their own natural aspect ratio (max-w-full h-auto) — not a fit for next/image.
+            // eslint-disable-next-line @next/next/no-img-element
+            return <img src={resolvedSrc} alt={alt || ''} {...props} className="max-w-full h-auto rounded-lg shadow-sm" />;
           },
           p: ({ ...props }) => <p {...props} className="mb-3 last:mb-0 leading-relaxed" />,
-          table: ({ ...props }) => (
-            <ScrollArea
-              direction="horizontal"
-              containerClassName="my-3 rounded-xl border border-gray-200/50 shadow-lg backdrop-blur-sm dark:border-gray-700/50"
-              className="pb-2"
-            >
-              <table className="min-w-full border-collapse" {...props} />
-            </ScrollArea>
-          ),
-          thead: ({ ...props }) => (
-            <thead className="bg-gray-100 dark:bg-gray-800" {...props} />
-          ),
-          th: ({ ...props }) => (
-            <th className="border-b border-gray-200 dark:border-gray-700 px-4 py-3 text-left font-bold text-primary text-sm" {...props} />
-          ),
-          td: ({ ...props }) => (
-            <td className="border-b border-gray-100 dark:border-gray-800 px-4 py-3 dark:text-gray-200 text-sm" {...props} />
-          ),
-          tr: ({ ...props }) => (
-            <tr className="hover:bg-gray-50 dark:hover:bg-gray-800/50" {...props} />
-          ),
-          li: ({ children, ...props }) => {
-            const hasBoldContent = React.Children.toArray(children).some(
-              (child) => React.isValidElement(child) && child.type === "strong"
-            );
+          table: ({ children, ...props }) => {
+            const layoutClass = hasCompactFirstColumn(children)
+              ? "chat-response-table--compact-first-column"
+              : "chat-response-table--wide-first-column";
 
             return (
-              <li {...props} className="list-none my-1">
-                <span className="mr-1 inline-block min-w-3 align-middle text-lg font-semibold leading-none text-primary">
-                  {hasBoldContent ? "• " : "- "}
-                </span>
-                <span>{children}</span>
+              <div className="chat-table-shell my-2 w-full overflow-x-auto overflow-y-hidden rounded-lg border border-gray-200/60 shadow-sm backdrop-blur-sm dark:border-gray-700/60">
+                <table className={`chat-response-table ${layoutClass} w-full border-collapse`} {...props}>
+                  {children}
+                </table>
+              </div>
+            );
+          },
+          thead: ({ ...props }) => <thead {...props} />,
+          th: ({ ...props }) => (
+            <th className="chat-table-head-cell align-top border-b border-primary/40 bg-primary text-primary-content text-left font-bold" {...props} />
+          ),
+          td: ({ children, ...props }) => (
+            <td className="chat-table-body-cell align-top border-b whitespace-normal dark:text-gray-200" {...props}>
+              {renderTableCellChildren(children)}
+            </td>
+          ),
+          tr: ({ ...props }) => <tr className="chat-table-row" {...props} />,
+          br: () => <br />,
+          input: ({ children: _children, dangerouslySetInnerHTML: _dangerouslySetInnerHTML, className, ...props }) => (
+            <input
+              {...props}
+              className={["mr-2 align-middle", className].filter(Boolean).join(" ")}
+              readOnly={props.type === "checkbox" ? true : props.readOnly}
+            />
+          ),
+          li: ({ children, ...props }) => {
+            return (
+              <li {...props} className="mb-1.5 leading-relaxed">
+                {children}
               </li>
             );
           },
-          h1: ({ ...props }) => (
-            <h1 {...props} className="mb-3 mt-5 text-xl font-bold text-primary sm:text-2xl" />
-          ),
-          h2: ({ ...props }) => (
-            <h2 {...props} className="mb-2.5 mt-4 text-lg font-bold text-primary sm:text-xl" />
-          ),
-          h3: ({ ...props }) => (
-            <h3 {...props} className="mt-3.5 mb-2 flex items-center gap-2 text-base font-semibold text-primary sm:text-lg" />
-          ),
-          h4: ({ ...props }) => (
-            <h4 {...props} className="mt-3 mb-1.5 text-sm font-semibold text-primary/90 sm:text-base" />
-          ),
         }}
       >
         {normalizedContent}
@@ -250,7 +773,7 @@ const processContent = (content: unknown) => {
   );
 };
 
-function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit, originalQuestion }: MessageCardProps) {
+function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit, originalQuestion, isProcessing = false }: MessageCardProps) {
   const { user } = useUser();
   const [copiedMessage, setCopiedMessage] = useState<string | null>(null);
   const [thumbsUpClicked, setThumbsUpClicked] = useState<string | null>(null);
@@ -290,7 +813,7 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
           }
         }
       } catch (e) {
-        console.error("Error loading feedback state:", e);
+        logger.error('message-card', 'Error loading feedback state', e);
       }
     }
   }, [message.id]);
@@ -424,20 +947,13 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
       return;
     }
 
-    const feedbackData = {
+    submitFeedback({
       message_id: message.id,
+      rating: -1,
+      feedback_text: feedbackText,
       question: originalQuestion || message.content || "",
       answer: displayedText,
-      feedback_type: "negative",
-      feedback: feedbackText,
-      timestamp: new Date().toISOString(),
-      user_name: user ? `${user.first_name || ""} ${user.last_name || ""}`.trim() || user.username || "Unknown" : "Unknown",
-      user_email: user?.email || "Unknown",
-    };
-
-    const existingFeedback = JSON.parse(localStorage.getItem("user_feedback") || "[]");
-    existingFeedback.push(feedbackData);
-    localStorage.setItem("user_feedback", JSON.stringify(existingFeedback));
+    });
 
     setFeedbackText("");
     setShowFeedbackForm(false);
@@ -453,6 +969,7 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
   };
 
   const isBotMessage = message.sender === "bot";
+  const hasRenderedTable = isBotMessage && containsRenderedTable(displayedText);
   const displayLanguage = getContentLanguage(displayedText);
   const displayFontClass = getKhmerFontClass(displayedText);
   const hasNoInfoMessage = /no relevant information found|information not found in indexed documents/i.test(
@@ -482,12 +999,14 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
           <div className="mr-1 flex flex-shrink-0 flex-col gap-1 opacity-0 transition-opacity duration-200 group-hover/message:opacity-100 sm:mr-2">
             <button
               onClick={() => {
+                if (isProcessing) return;
                 if (onEdit && message.content) {
                   onEdit(message.content, message.id);
                 }
               }}
-              className="rounded-lg border border-gray-200/50 bg-white/80 p-1.5 text-gray-500 shadow-md backdrop-blur-sm transition-all duration-200 hover:scale-110 hover:bg-white hover:text-primary dark:border-gray-700/50 dark:bg-gray-800/80 dark:text-gray-400 dark:hover:bg-gray-700"
-              title="Edit message"
+              disabled={isProcessing}
+              className="rounded-lg border border-gray-200/50 bg-white/80 p-1.5 text-gray-500 shadow-md backdrop-blur-sm transition-all duration-200 hover:scale-110 hover:bg-white hover:text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:scale-100 disabled:hover:bg-white/80 disabled:hover:text-gray-500 dark:border-gray-700/50 dark:bg-gray-800/80 dark:text-gray-400 dark:hover:bg-gray-700"
+              title={isProcessing ? "Wait for the current response to finish" : "Edit message"}
             >
               <Pencil className="h-3.5 w-3.5" />
             </button>
@@ -506,8 +1025,12 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
         )}
 
         <div
-          className={`flex w-full min-w-0 flex-col ${
-            isBotMessage ? "max-w-full" : "max-w-[86%] sm:max-w-[76%]"
+          className={`flex min-w-0 flex-col ${
+            isBotMessage
+              ? "w-full max-w-full"
+              : message.isVoice
+                ? "w-full max-w-[86%] sm:max-w-[76%]"
+                : "w-fit max-w-[86%] sm:max-w-[76%]"
           }`}
         >
           <div
@@ -521,7 +1044,13 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
                   : "rounded-[1.25rem] border border-primary/70 bg-primary text-primary-foreground shadow-[0_10px_20px_rgba(165,60,111,0.18)]"
             }`}
           >
-            <div className={`relative ${isBotMessage && !message.isVoice ? "px-0 py-0.5" : "p-3 sm:p-4"}`}>
+            <div className={`relative ${
+              isBotMessage && !message.isVoice
+                ? "px-0 py-0.5"
+                : message.sender === "user" && !message.isVoice
+                  ? "px-3 py-2.5 sm:px-3.5 sm:py-3"
+                  : "p-3 sm:p-4"
+            }`}>
               {message.isVoice && (message.voiceBlob || message.voiceUrl) ? (
                 <div className="flex min-w-[180px] w-full flex-col gap-2.5">
                   <div className="flex items-center gap-2.5">
@@ -588,11 +1117,11 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
                   }`}
                 >
                   {isBotMessage ? (
-                    <div className="text-sm leading-6 sm:text-[15px]">
+                    <div className={`${hasRenderedTable ? "w-full" : "w-full max-w-[56rem]"} text-sm leading-6 sm:text-[15px]`}>
                       {processContent(displayedText)}
                     </div>
                   ) : (
-                    <div className="text-sm leading-6 sm:text-[15px]">
+                    <div className="text-sm leading-5 sm:text-[15px] sm:leading-[1.4]">
                       <div className={`font-sans text-primary-foreground ${displayFontClass}`} lang={displayLanguage}>
                         {displayedText}
                       </div>
@@ -614,8 +1143,8 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
               )}
 
               {message.sender === "user" && !message.isVoice && (
-                <div className="mt-2.5 flex items-center justify-end gap-2 border-t border-white/20 pt-2">
-                  <span className="text-xs text-primary-foreground/70">
+                <div className="mt-1 flex items-center justify-end gap-1 border-t border-white/20 pt-1">
+                  <span className="text-[10px] text-primary-foreground/70 sm:text-[11px]">
                     {message.timestamp}
                   </span>
                 </div>
@@ -671,43 +1200,60 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
 
           {message.documentReferences && message.documentReferences.length > 0 && (
             <div className="grid gap-3 sm:grid-cols-2">
-              {message.documentReferences.map((docRef, index) => (
-                <div
-                  key={docRef.doc_id || index}
-                  className="group/doc cursor-pointer rounded-xl border border-border/70 bg-base-100 p-3 shadow-sm transition hover:shadow-md"
-                  onClick={() => handleViewPdf(docRef.doc_id)}
-                  onMouseEnter={() => setHoveredDoc(docRef.doc_id || null)}
-                  onMouseLeave={() => setHoveredDoc(null)}
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-900/20">
-                      <Image
-                        src="/PDFicon.svg"
-                        alt="PDF"
-                        width={24}
-                        height={24}
-                        className="w-5 h-5"
-                      />
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-bold text-gray-900 dark:text-gray-100 group-hover/doc:text-primary transition-colors truncate">
-                        {docRef.file_name?.replace(/\.[^/.]+$/, "") || "Document"}
-                      </p>
-                      <div className="flex items-center gap-2 mt-1.5">
-                        {docRef.page_display && (
-                          <span className="text-xs font-semibold text-primary bg-primary/10 px-2 py-0.5 rounded-full">
-                            {docRef.page_display}
-                          </span>
-                        )}
-                        <span className="text-xs text-gray-500 dark:text-gray-400">
-                          Score: <span className="font-semibold">{docRef.scores_str || docRef.max_score?.toFixed(2) || 'N/A'}</span>
-                        </span>
+              {message.documentReferences.map((docRef, index) => {
+                const previewImageUrl = resolveReferenceImageUrl(docRef);
+                return (
+                  <div
+                    key={docRef.doc_id || index}
+                    className="group/doc cursor-pointer rounded-xl border border-border/70 bg-base-100 p-3 shadow-sm transition hover:shadow-md"
+                    onClick={() => handleViewPdf(docRef.doc_id)}
+                    onMouseEnter={() => setHoveredDoc(docRef.doc_id || null)}
+                    onMouseLeave={() => setHoveredDoc(null)}
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-900/20">
+                        <Image
+                          src="/PDFicon.svg"
+                          alt="PDF"
+                          width={24}
+                          height={24}
+                          className="w-5 h-5"
+                        />
                       </div>
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-bold text-gray-900 dark:text-gray-100 group-hover/doc:text-primary transition-colors truncate">
+                          {docRef.file_name?.replace(/\.[^/.]+$/, "") || "Document"}
+                        </p>
+                        <div className="flex items-center gap-2 mt-1.5">
+                          {docRef.page_display && (
+                            <span className="text-xs font-semibold text-primary bg-primary/10 px-2 py-0.5 rounded-full">
+                              {docRef.page_display}
+                            </span>
+                          )}
+                          <span className="text-xs text-gray-500 dark:text-gray-400">
+                            Score: <span className="font-semibold">{docRef.scores_str || docRef.max_score?.toFixed(2) || 'N/A'}</span>
+                          </span>
+                        </div>
+                      </div>
+                      <ChevronRight className={`w-5 h-5 text-primary/60 group-hover/doc:text-primary group-hover/doc:translate-x-1 transition-all duration-300 ${hoveredDoc === docRef.doc_id ? 'translate-x-1' : ''}`} />
                     </div>
-                    <ChevronRight className={`w-5 h-5 text-primary/60 group-hover/doc:text-primary group-hover/doc:translate-x-1 transition-all duration-300 ${hoveredDoc === docRef.doc_id ? 'translate-x-1' : ''}`} />
+                    {previewImageUrl && (
+                      <div className="relative mt-2 h-36 overflow-hidden rounded-lg border border-border/60 bg-base-200/40">
+                        <Image
+                          src={previewImageUrl}
+                          alt={`${docRef.file_name || "Document"} image preview`}
+                          fill
+                          unoptimized
+                          className="object-contain bg-white"
+                          onError={(event) => {
+                            event.currentTarget.style.display = "none";
+                          }}
+                        />
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -736,8 +1282,18 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
               <div
                 key={index}
                 lang={getContentLanguage(suggestion)}
-                className={`cursor-pointer rounded-lg bg-primary/5 px-3 py-2 text-sm text-primary transition-colors hover:bg-primary/10 dark:bg-primary/10 dark:hover:bg-primary/20 ${getKhmerFontClass(suggestion)}`}
-                onClick={() => onSuggestionClick && onSuggestionClick(suggestion)}
+                role="button"
+                aria-disabled={isProcessing}
+                title={isProcessing ? "Wait for the current response to finish" : undefined}
+                className={`rounded-lg px-3 py-2 text-sm transition-colors ${getKhmerFontClass(suggestion)} ${
+                  isProcessing
+                    ? "cursor-not-allowed bg-primary/5 text-primary/40 dark:bg-primary/10 dark:text-white/40"
+                    : "cursor-pointer bg-primary/5 text-primary hover:bg-primary/10 dark:bg-primary/10 dark:text-white dark:hover:bg-primary/20 dark:hover:text-white"
+                }`}
+                onClick={() => {
+                  if (isProcessing) return;
+                  if (onSuggestionClick) onSuggestionClick(suggestion);
+                }}
               >
                 {suggestion}
               </div>
@@ -776,6 +1332,12 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
                   setShowFeedbackForm(false);
                   saveFeedbackState("up");
                   showToast("Thanks for the feedback!");
+                  submitFeedback({
+                    message_id: message.id,
+                    rating: 1,
+                    question: originalQuestion || message.content || "",
+                    answer: displayedText,
+                  });
                 }}
                 className={`rounded-lg p-2 transition-all duration-200 hover:scale-110 ${
                   thumbsUpClicked === message.id
@@ -871,4 +1433,3 @@ function MessageCard({ message, hasDownloadPrivilege, onSuggestionClick, onEdit,
 }
 
 export default memo(MessageCard, arePropsEqual);
-

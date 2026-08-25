@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { getAllDocuments } from "@/services/documents/document.service";
 import { DocumentProps } from "@/types/document-type";
 import { Button } from "@/components/ui/button";
+import { logger } from "@/lib/logger";
 
 export default function DocumentManagementPage() {
   const router = useRouter();
@@ -17,7 +18,7 @@ export default function DocumentManagementPage() {
         const docs = await getAllDocuments();
         setDocuments(docs as DocumentProps[]);
       } catch (error) {
-        console.error("Error fetching documents:", error);
+        logger.error('documents', "Error fetching documents:", error);
       } finally {
         setLoading(false);
       }

@@ -1,6 +1,8 @@
 import React from "react";
 import "@/app/globals.css";
 import { ThemeProvider } from "@/components/ThemeProvider";
+import SmoothScrollProvider from "@/components/SmoothScrollProvider";
+import { UnhandledErrorBoundary } from "@/components/UnhandledErrorBoundary";
 
 export default function RootLayout({
   children,
@@ -8,7 +10,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" suppressHydrationWarning data-scroll-behavior="smooth">
       <head>
         <link rel="icon" href="/favicon.ico" />
       </head>
@@ -22,7 +24,11 @@ export default function RootLayout({
           enableSystem
           disableTransitionOnChange
         >
-          {children}
+          <SmoothScrollProvider>
+            <UnhandledErrorBoundary>
+              {children}
+            </UnhandledErrorBoundary>
+          </SmoothScrollProvider>
         </ThemeProvider>
       </body>
     </html>

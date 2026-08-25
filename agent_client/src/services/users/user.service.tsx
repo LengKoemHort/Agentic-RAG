@@ -6,7 +6,7 @@ import { logger } from "@/lib/logger";
 import { validateResponse, UserSchema, LoginResponseSchema } from "@/lib/api-schemas";
 import { withRetry } from "@/lib/retry";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL;
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "";
 
 /**
  * Get current authenticated user

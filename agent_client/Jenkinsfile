@@ -1,0 +1,190 @@
+// Frontend CI/CD pipeline: lint -> build smoke test -> security scan ->
+// auto-deploy to UAT -> manual-approval-gated promote to production.
+// No Docker image is built for this app -- it runs the team's actual
+// existing flow directly (npm ci -> npm run build -> npm run start:ha,
+// i.e. `node server.cjs`, which already handles HTTPS + reverse-proxying
+// to the backend on its own). pm2 manages the long-running process so a
+// deploy stage can start/restart/health-check it without hanging the
+// pipeline. Requires Node.js + pm2 on whatever runs these steps (baked
+// into ~/Desktop/CI_CD/Dockerfile.jenkins) and a Jenkins agent (or, on a
+// single-box setup, the built-in node) labeled 'gpu-docker' for the deploy
+// stages. See CI_CD_SETUP.md in ~/Desktop/CI_CD for one-time wiring.
+//
+// Unlike the backend, UAT and production are NOT the same build promoted
+// unchanged: several NEXT_PUBLIC_* env vars (API base URL, etc.) are
+// compiled into the client-side bundle at `npm run build` time, and UAT/
+// prod point at different backend ports -- so each deploy stage runs its
+// own `npm run build` with that environment's own .env in place. What's
+// "promoted" is the commit, not a single immutable artifact.
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_SHORT_SHA = sh(script: 'git rev-parse --short=8 HEAD', returnStdout: true).trim()
+                }
+            }
+        }
+
+        stage('Install') {
+            steps {
+                sh 'npm ci'
+            }
+        }
+
+        stage('Lint') {
+            steps {
+                sh 'npm run lint'
+            }
+        }
+
+        stage('Build (smoke test)') {
+            steps {
+                // Fails fast on a real build break using whatever .env is
+                // already checked out, before spending time on per-
+                // environment deploy builds below. Its .next/ output isn't
+                // used for anything -- each deploy stage rebuilds with the
+                // right environment's own .env.
+                sh 'npm run build'
+            }
+        }
+
+        stage('Security scan') {
+            parallel {
+                stage('npm audit') {
+                    steps {
+                        sh 'npm audit --audit-level=high'
+                    }
+                }
+                stage('gitleaks') {
+                    steps {
+                        // Still via a throwaway container (not installed
+                        // directly) -- depends on jenkins_home being a real
+                        // bind mount, not a named volume, for the -v mount
+                        // below to see the actual workspace. See
+                        // CI_CD_SETUP.md / DEVOPS_REQUIREMENTS.md.
+                        sh 'docker run --rm -v "$PWD":/repo zricethezav/gitleaks:latest detect --source=/repo --no-git -v'
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to UAT') {
+            when { branch 'main' }
+            agent { label 'gpu-docker' }
+            steps {
+                script {
+                    deployFrontend('UAT', 'agent_client_dev', '/var/jenkins_home/deploy/agent_client_dev', '3001')
+                }
+            }
+        }
+
+        stage('Promote to production approval') {
+            when { branch 'main' }
+            steps {
+                timeout(time: 30, unit: 'MINUTES') {
+                    input message: "${env.GIT_SHORT_SHA} is live on UAT (port 3001). Promote it to production (port 3000)? This rebuilds from the same commit with production's own .env -- it does not reuse UAT's build output."
+                }
+            }
+        }
+
+        stage('Promote to production') {
+            when { branch 'main' }
+            agent { label 'gpu-docker' }
+            steps {
+                script {
+                    deployFrontend('production', 'agent_client', '/var/jenkins_home/deploy/agent_client', '3000')
+                }
+            }
+        }
+    }
+}
+
+// Shared by both deploy stages -- only what differs between UAT and
+// production (pm2 process name, deploy directory, host port) is passed in.
+// deployDir must already exist with a real .env in it (see
+// CI_CD_SETUP.md) -- this never touches that file, only reads it. Builds
+// happen inside a fresh releases/<git-sha>/ copy so a failed deploy never
+// touches the previous good release, and rollback is just starting pm2
+// against that previous release's directory again -- no rebuild needed to
+// roll back, only to roll forward.
+def deployFrontend(envLabel, pm2Name, deployDir, hostPort) {
+    withEnv([
+        "DEPLOY_ENV=${envLabel}",
+        "PM2_NAME=${pm2Name}",
+        "DEPLOY_DIR=${deployDir}",
+        "HOST_PORT=${hostPort}",
+    ]) {
+        sh '''
+            set -e
+            mkdir -p "$DEPLOY_DIR/releases"
+            RELEASE_DIR="$DEPLOY_DIR/releases/$GIT_SHORT_SHA"
+            rm -rf "$RELEASE_DIR"
+            mkdir -p "$RELEASE_DIR"
+
+            cp -a "$WORKSPACE"/. "$RELEASE_DIR"/
+            rm -rf "$RELEASE_DIR/.git"
+
+            cp "$DEPLOY_DIR/.env" "$RELEASE_DIR/.env"
+
+            cd "$RELEASE_DIR"
+            set -a; . ./.env; set +a
+            export PORT="$HOST_PORT"
+            npm run build
+
+            pm2 delete "$PM2_NAME" >/dev/null 2>&1 || true
+            pm2 start npm --name "$PM2_NAME" --cwd "$RELEASE_DIR" -- run start:ha
+
+            ok=0
+            for i in $(seq 1 15); do
+                if curl -sf "http://127.0.0.1:${HOST_PORT}/" >/dev/null; then ok=1; break; fi
+                sleep 4
+            done
+
+            if [ "$ok" = "1" ]; then
+                echo "$GIT_SHORT_SHA" > "$DEPLOY_DIR/.last_good_release"
+                # Keep the 3 most-recently-created releases, prune the rest.
+                ls -1t "$DEPLOY_DIR/releases" | tail -n +4 | while read -r old; do
+                    rm -rf "$DEPLOY_DIR/releases/$old"
+                done
+                echo "[$DEPLOY_ENV] deploy of $GIT_SHORT_SHA succeeded."
+                exit 0
+            fi
+
+            echo "[$DEPLOY_ENV] health check failed after deploying $GIT_SHORT_SHA"
+
+            PREV=""
+            if [ -f "$DEPLOY_DIR/.last_good_release" ]; then PREV=$(cat "$DEPLOY_DIR/.last_good_release"); fi
+            if [ -z "$PREV" ] || [ ! -d "$DEPLOY_DIR/releases/$PREV" ]; then
+                echo "[$DEPLOY_ENV] no previous known-good release available -- nothing to roll back to. Manual intervention required."
+                exit 1
+            fi
+
+            echo "[$DEPLOY_ENV] rolling back to $PREV"
+            pm2 delete "$PM2_NAME" >/dev/null 2>&1 || true
+            pm2 start npm --name "$PM2_NAME" --cwd "$DEPLOY_DIR/releases/$PREV" -- run start:ha
+
+            rollback_ok=0
+            for i in $(seq 1 15); do
+                if curl -sf "http://127.0.0.1:${HOST_PORT}/" >/dev/null; then rollback_ok=1; break; fi
+                sleep 4
+            done
+
+            if [ "$rollback_ok" = "1" ]; then
+                echo "[$DEPLOY_ENV] rollback to $PREV succeeded; $GIT_SHORT_SHA did not deploy."
+            else
+                echo "[$DEPLOY_ENV] rollback to $PREV ALSO failed -- service may be down, manual intervention required."
+            fi
+            exit 1
+        '''
+    }
+}

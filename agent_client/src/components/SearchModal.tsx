@@ -4,6 +4,7 @@ import React, { useEffect, useState, useRef } from "react";
 import { MessageSquareText, Search, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import ScrollArea from "@/components/ui/scroll-area";
+import { logger } from "@/lib/logger";
 import {
   getChatSessions,
   searchChatSessionsWithContent,
@@ -79,7 +80,7 @@ export default function SearchModal({
       const sessions = await getChatSessions();
       setRecentSessions(sessions.filter((s) => s.message_count > 0).slice(0, 10));
     } catch (error) {
-      console.error("Error loading recent sessions:", error);
+      logger.error('search', "Error loading recent sessions:", error);
     }
   };
 
@@ -91,7 +92,7 @@ export default function SearchModal({
       const sessions = await searchChatSessionsWithContent(query);
       setSearchResults(sessions);
     } catch (error) {
-      console.error("Error searching sessions:", error);
+      logger.error('search', "Error searching sessions:", error);
       setSearchResults([]);
     } finally {
       setLoading(false);
@@ -109,7 +110,7 @@ export default function SearchModal({
       router.push(`/c/${newSession.id}`);
       onClose();
     } catch (error) {
-      console.error("Failed to create new chat:", error);
+      logger.error('search', "Failed to create new chat:", error);
       router.push("/c");
       onClose();
     }

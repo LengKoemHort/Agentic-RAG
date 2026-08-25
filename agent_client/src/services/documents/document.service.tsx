@@ -1,6 +1,7 @@
 import API from "@/lib/axios";
 import { normalizeDocumentsDepartments } from "@/lib/document-utils";
 import { is404Error } from "@/lib/error-handler";
+import { logger } from "@/lib/logger";
 import { DocumentPayload } from "@/types/document-type";
 
 export const getUserProfile = async () => {
@@ -14,7 +15,17 @@ export async function getAllDocuments() {
     const docs = res.data.body.results;
     return normalizeDocumentsDepartments(docs);
   } catch (error) {
-    console.error("Error fetching documents:", error);
+    logger.error("document", "Error fetching documents", error);
+    return [];
+  }
+}
+
+export async function getDocumentSuggestions() {
+  try {
+    const res = await API.get("/api/documents/suggestions/");
+    return res.data.body || [];
+  } catch (error) {
+    logger.error("document", "Error fetching document suggestions", error);
     return [];
   }
 }
@@ -24,7 +35,7 @@ export async function getDocumentDetail(document_id: string) {
     const res = await API.get(`/api/documents/${document_id}/`);
     return res.data.body;
   } catch (error) {
-    console.error("Error fetching documents:", error);
+    logger.error("document", "Error fetching documents", error);
     throw error;
   }
 }
@@ -34,55 +45,114 @@ export async function getDocumentDetail(document_id: string) {
  * @param document_id - Document ID to delete
  * @param skipReload - If true, doesn't reload the page (for use with React Query invalidation)
  */
-export async function softDeleteDocument(document_id: string, skipReload = false) {
-  try {
-    await API.delete(`/api/documents/${document_id}/delete/`);
+const deleteQueues = new Map<string, Promise<void>>();
+const completedDeletes = new Set<string>();
 
-    if (!skipReload) {
-      window.location.reload();
+async function enqueueDelete(
+  document_id: string,
+  operation: () => Promise<void>
+): Promise<void> {
+  if (completedDeletes.has(document_id)) return;
+
+  const prev = deleteQueues.get(document_id) ?? Promise.resolve();
+  const next = prev.then(operation, operation);
+  deleteQueues.set(document_id, next);
+
+  next.finally(() => {
+    if (deleteQueues.get(document_id) === next) {
+      deleteQueues.delete(document_id);
     }
-  } catch (error) {
-    console.error("Error deleting document:", error);
-    throw error;
-  }
+  });
+
+  return next;
+}
+
+export async function softDeleteDocument(document_id: string, skipReload = false) {
+  return enqueueDelete(document_id, async () => {
+    try {
+      await API.delete(`/api/documents/${document_id}/delete/`);
+
+      if (!skipReload) {
+        window.location.reload();
+      }
+    } catch (error) {
+      logger.error("document", "Error deleting document", error);
+      throw error;
+    }
+  });
 }
 
 export async function hardDeleteDocument(document_id: string, skipReload = false) {
-  try {
-    await API.delete(`/api/documents/${document_id}/delete/?hard=true`);
+  return enqueueDelete(document_id, async () => {
+    try {
+      await API.delete(`/api/documents/${document_id}/delete/?hard=true`);
 
-    if (!skipReload) {
-      window.location.reload();
+      completedDeletes.add(document_id);
+
+      if (!skipReload) {
+        window.location.reload();
+      }
+    } catch (error) {
+      logger.error("document", "Error permanently deleting document", error);
+      throw error;
     }
-  } catch (error) {
-    console.error("Error permanently deleting document:", error);
-    throw error;
-  }
+  });
 }
 
 export async function uploadDocument(payload: { file_name: string; file_data: string; title: string }, retries = 3) {
   let lastError: any;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      console.log(`[Upload] Attempt ${attempt}/${retries}`);
       const res = await API.post("/api/documents/upload/", payload);
       return res.data;
     } catch (error: any) {
       lastError = error;
-      const isConnectionError = error.code === 'ECONNRESET' || 
+      const isConnectionError = error.code === 'ECONNRESET' ||
                                 error.message?.includes('Connection reset') ||
                                 error.response?.status === 0 ||
                                 error.message?.includes('ERR_CONNECTION_RESET');
       if (isConnectionError && attempt < retries) {
-        console.warn(`[Upload] Connection reset, retrying... (${attempt}/${retries})`);
         await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
         continue;
       }
-      console.error(`[Upload] Error uploading document:`, error);
+      logger.error("document", "Error uploading document", error);
       throw error;
     }
   }
   throw lastError;
+}
+
+export interface BatchUploadFile {
+  file_name: string;
+  file_data: string;
+  title: string;
+  department_id: string;
+  type_id: string;
+  effective_date?: string;
+  expiry_date?: string;
+  memos?: string;
+}
+
+export interface BatchUploadResult {
+  success: boolean;
+  file_name: string;
+  id?: string;
+  title?: string;
+  original_filename?: string;
+  file_size?: number;
+  status?: string;
+  indexing_job_id?: string | null;
+  error?: string;
+}
+
+export async function uploadDocumentsBatch(files: BatchUploadFile[]) {
+  try {
+    const res = await API.post("/api/documents/upload-batch/", { files });
+    return res.data.body.results as BatchUploadResult[];
+  } catch (error) {
+    logger.error("document", "Error uploading document batch", error);
+    throw error;
+  }
 }
 
 export async function updateDocument(document: any, id: string) {
@@ -93,7 +163,7 @@ export async function updateDocument(document: any, id: string) {
     );
     return res.data;
   } catch (error) {
-    console.error("Error updating document:", error);
+    logger.error("document", "Error updating document", error);
     throw error;
   }
 }
@@ -152,7 +222,7 @@ export async function getDocumentsByPage(page: number, filters?: DocumentFilters
       hasPreviousPage,
     };
   } catch (error) {
-    console.error("Error fetching paginated documents:", error);
+    logger.error("document", "Error fetching paginated documents", error);
     return {
       documents: [],
       hasNextPage: false,
@@ -189,7 +259,7 @@ export async function viewDocument(documentId: string) {
     if (is404Error(error)) {
       throw new Error("Document not found. It may have been deleted or moved.");
     }
-    console.error("Error viewing document:", error);
+    logger.error("document", "Error viewing document", error);
     throw error;
   }
 }
@@ -215,7 +285,7 @@ export async function viewDocumentDownloadPrivilege(documentId: string) {
       document.body.removeChild(iframe);
     }, 30000); // 30 seconds should be enough for download to start
   } catch (error) {
-    console.error("[Download] Error viewing document:", error);
+    logger.error("document", "Error downloading document", error);
 
     // Handle 404 errors specifically
     if (is404Error(error)) {
@@ -239,7 +309,7 @@ export async function uploadDocumentNewVersion(
     );
     return res.data;
   } catch (error) {
-    console.error("Error updating document:", error);
+    logger.error("document", "Error updating document", error);
     throw error;
   }
 }
@@ -255,7 +325,7 @@ export async function updateDocumentVersion(
     );
     return res.data;
   } catch (error) {
-    console.error("Error updating document version:", error);
+    logger.error("document", "Error updating document version", error);
     throw error;
   }
 }
@@ -284,7 +354,7 @@ export async function getInactiveDocumentsByPage(page: number, filters?: Documen
       totalPages: Math.ceil(count / pageSize),
     };
   } catch (error) {
-    console.error("Error fetching inactive documents:", error);
+    logger.error("document", "Error fetching inactive documents", error);
     return {
       documents: [],
       hasNextPage: false,
@@ -309,7 +379,7 @@ export async function restoreDocument(document_id: string, skipReload = false) {
       window.location.reload();
     }
   } catch (error) {
-    console.error("Error restoring document:", error);
+    logger.error("document", "Error restoring document", error);
     throw error;
   }
 }

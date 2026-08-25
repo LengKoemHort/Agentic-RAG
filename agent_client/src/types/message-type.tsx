@@ -16,6 +16,7 @@ export interface DocumentReference {
   pages?: number[];          // Array of page numbers [1, 3, 5, 7]
   page_display?: string;     // Formatted string "pp. 1, 3, 5, 7"
   html_card?: string;        // Optional HTML card for rendering
+  html?: string;
 }
 
 export interface ChatMessage {

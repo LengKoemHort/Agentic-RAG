@@ -3,8 +3,9 @@ import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { setTokens } from "@/lib/token-store";
 import API from "@/lib/axios";
+import { isTimeoutError } from "@/lib/error-handler";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL;
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -28,13 +29,19 @@ export default function LoginPage() {
 
       router.push("/c");
     } catch (error: unknown) {
-      console.error('Login error:', error);
       let errorMessage = "Your password is incorrect or this account doesn't exist. Please check and try again";
-      if (error && typeof error === 'object' && 'response' in error) {
+      if (isTimeoutError(error)) {
+        errorMessage = "Login request timed out. Please try again.";
+      } else if (error && typeof error === 'object' && 'response' in error) {
         const axiosError = error as any;
+        const status = axiosError.response?.status;
         if (axiosError.response?.data?.result_message) {
           errorMessage = axiosError.response.data.result_message;
+        } else if (status >= 500) {
+          errorMessage = "Server is currently unavailable. Please try again later.";
         }
+      } else if (error instanceof Error && (error.message.includes('Network Error') || error.message.includes('Failed to fetch'))) {
+        errorMessage = "Cannot connect to the server. Please check your connection and try again.";
       }
       setError(errorMessage);
     } finally {

@@ -1,5 +1,4 @@
 import { Loader2 } from "lucide-react";
-import ScrollArea from "@/components/ui/scroll-area";
 
 interface FilterableItem {
   id: string;
@@ -16,6 +15,7 @@ interface DocumentDropdownProps {
   filteredDocuments: FilterableItem[];
   isLoading: boolean;
   onSelect: (doc: FilterableItem) => void;
+  position?: "up" | "down";
 }
 
 export default function DocumentDropdown({
@@ -24,18 +24,32 @@ export default function DocumentDropdown({
   filteredDocuments,
   isLoading,
   onSelect,
+  position = "up",
 }: DocumentDropdownProps) {
   if (!show) return null;
 
+  const getDisplayLabel = (doc: FilterableItem) => {
+    if (doc.label === "@list") {
+      return "All documents";
+    }
+
+    if (doc.id.startsWith("type-")) {
+      return doc.typeName || doc.key;
+    }
+
+    return doc.fileName || doc.label.replace("@", "");
+  };
+
   return (
-    <ScrollArea
-      direction="vertical"
-      containerClassName="surface-panel absolute bottom-full left-0 right-0 z-50 mb-1.5 max-h-44 rounded-xl border border-primary/20"
-      className="rounded-xl"
+    <div
+      className={`surface-panel absolute left-0 right-0 z-50 max-h-[8.75rem] overflow-y-auto overscroll-contain rounded-xl border border-primary/20 ${
+        position === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5"
+      }`}
+      onWheel={(event) => event.stopPropagation()}
     >
       {isLoading ? (
         <div className="flex items-center gap-2 px-3 py-2.5 text-sm text-muted-foreground">
-          <Loader2 className="w-4 h-4 animate-spin" />
+          <Loader2 className="h-4 w-4 animate-spin" />
           Loading documents...
         </div>
       ) : filteredDocuments.length > 0 ? (
@@ -45,17 +59,7 @@ export default function DocumentDropdown({
             className="cursor-pointer border-b border-border/60 px-3 py-2.5 text-sm transition-colors duration-200 last:border-b-0 first:rounded-t-xl last:rounded-b-xl hover:bg-primary/10"
             onClick={() => onSelect(doc)}
           >
-            <span className="font-medium text-primary">{doc.label}</span>
-            {doc.fileName && doc.label !== "@list" && (
-              <span className="ml-2 text-xs text-muted-foreground">
-                ({doc.fileName})
-              </span>
-            )}
-            {doc.label === "@list" && (
-              <span className="ml-2 text-xs text-muted-foreground">
-                (show all documents)
-              </span>
-            )}
+            <span className="font-medium text-primary">{getDisplayLabel(doc)}</span>
           </div>
         ))
       ) : (
@@ -65,6 +69,6 @@ export default function DocumentDropdown({
             : "No documents found"}
         </div>
       )}
-    </ScrollArea>
+    </div>
   );
 }

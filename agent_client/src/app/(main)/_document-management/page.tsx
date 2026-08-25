@@ -17,9 +17,11 @@ import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import React, { useEffect, useState } from "react";
 import TableHeader from "./(components)/table-header";
+import { documentTableMinWidthClass } from "./(components)/table-grid";
 import Pignation from "../_chatbot/(components)/Pignation";
 import { useUser } from "@/context/UserContext";
 import { hasDocumentManagementPrivilege } from "@/services/users/user-helper";
+import { getDocumentDateTimestamp } from "@/lib/document-date";
 
 interface Option {
   label: string;
@@ -29,14 +31,52 @@ interface Option {
 const table_headers = [
   "Title",
   "Version",
-  "Size",
   "Memos",
   "Effective Date",
   "Document Type",
   "Department",
   "Status",
-  "\u00A0",
+  "View",
+  "Actions",
 ];
+
+type DocumentListPageData = Awaited<ReturnType<typeof getDocumentsByPage>>;
+
+function shouldPollDocumentStatuses(data?: DocumentListPageData): boolean {
+  const documents = data?.documents as DocumentProps[] | undefined;
+  if (!documents || documents.length === 0) {
+    return false;
+  }
+
+  return documents.some((document) => {
+    if (document.is_vector_processed) {
+      return false;
+    }
+
+    const status = (document.status || "").trim().toLowerCase();
+    if (status === "ready" || status === "failed" || status === "error") {
+      return false;
+    }
+    if (status) {
+      return true;
+    }
+
+    const indexingStage = (document.indexing_stage || "").trim().toLowerCase();
+    if (indexingStage === "ready" || indexingStage === "completed" || indexingStage === "done") {
+      return false;
+    }
+    if (indexingStage === "failed" || indexingStage === "error") {
+      return false;
+    }
+    if (indexingStage) {
+      return true;
+    }
+
+    return /process|index|queue|embed|vector|running|wait|deactivat/i.test(
+      document.indexing_message || "",
+    );
+  });
+}
 
 export default function DocumentManagement() {
   const { user, hasAdminPrivilege } = useUser();
@@ -72,6 +112,11 @@ export default function DocumentManagement() {
       search: search.trim() || undefined,
       searchType: searchType,
     }),
+    refetchInterval: (query) => {
+      const queryData = query.state.data as DocumentListPageData | undefined;
+      return shouldPollDocumentStatuses(queryData) ? 3000 : false;
+    },
+    refetchIntervalInBackground: true,
   });
 
   const documents = (data?.documents as DocumentProps[]) || [];
@@ -106,14 +151,12 @@ export default function DocumentManagement() {
     return [{ label: "All", value: "all" }, ...baseOptions];
   };
 
-
-
   const sortedDocs = React.useMemo(() => {
     const docs = [...documents];
     docs.sort((a, b) => {
-      const dateA = new Date(a.effective_date || a.published_date);
-      const dateB = new Date(b.effective_date || b.published_date);
-      return dateB.getTime() - dateA.getTime(); // Default to latest to earliest
+      const dateA = getDocumentDateTimestamp(a.effective_date || a.published_date);
+      const dateB = getDocumentDateTimestamp(b.effective_date || b.published_date);
+      return dateB - dateA;
     });
     return docs;
   }, [documents]);
@@ -283,11 +326,16 @@ export default function DocumentManagement() {
                 </div>
 
                 {hasDocumentManagement && (
-                  <Link href="/d/upload">
-                    <Button size="sm" className="h-8 w-full bg-primary px-3 text-xs md:w-20">
-                      Upload
-                    </Button>
-                  </Link>
+                  <div className="flex items-center gap-2">
+                    <Link href="/d/upload-multiple" className="link text-xs whitespace-nowrap">
+                      Upload multiple
+                    </Link>
+                    <Link href="/d/upload">
+                      <Button size="sm" className="h-8 w-full bg-primary px-3 text-xs md:w-20">
+                        Upload
+                      </Button>
+                    </Link>
+                  </div>
                 )}
               </div>
 
@@ -324,13 +372,15 @@ export default function DocumentManagement() {
           {/* Scrollable content area */}
           <div className="flex-1 min-h-0 overflow-y-auto min-w-0">
             <div className="mx-auto max-w-5xl px-2.5 sm:px-3">
-              {/* Table header - Sticky within scroll container */}
-              <div className="sticky top-0 z-10 bg-base-100 shadow-sm">
-                <TableHeader headers={table_headers} />
-              </div>
+              <div className="overflow-x-auto pb-2">
+                <div className={documentTableMinWidthClass}>
+                  {/* Table header - Sticky within scroll container */}
+                  <div className="sticky top-0 z-10 bg-base-100 shadow-sm">
+                    <TableHeader headers={table_headers} />
+                  </div>
 
-              {/* documents */}
-              <div className="mt-2.5 space-y-2">
+                  {/* documents */}
+                  <div className="mt-2.5 space-y-2">
                 {isLoading ? (
                   <div className="flex justify-center items-center py-12">
                     <span className="loading loading-spinner loading-lg"></span>
@@ -350,7 +400,6 @@ export default function DocumentManagement() {
                         title={document.title}
                         code={document.code}
                         version={document.version}
-                        file_size={document.file_size}
                         publisher_name={document.publisher_name}
                         published_date={document.published_date}
                         effective_date={document.effective_date}
@@ -370,18 +419,20 @@ export default function DocumentManagement() {
                   </>
                 )}
 
-                {sortedDocs.length > 0 && (
-                  <Pignation
-                    currentPage={currentPage}
-                    hasNextPage={hasNextPage}
-                    hasPreviousPage={hasPreviousPage}
-                    onPageChange={(page) => setCurrentPage(page)}
-                  />
-                )}
+                  {sortedDocs.length > 0 && (
+                    <Pignation
+                      currentPage={currentPage}
+                      hasNextPage={hasNextPage}
+                      hasPreviousPage={hasPreviousPage}
+                      onPageChange={(page) => setCurrentPage(page)}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           </div>
         </div>
+      </div>
       )}
     </>
   );

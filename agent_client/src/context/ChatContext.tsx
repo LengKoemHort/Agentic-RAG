@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useState, ReactNode, useEffect } from "react";
 import { ChatMessage } from "@/types/message-type";
+import { logger } from "@/lib/logger";
 interface ChatContextType {
   messages: ChatMessage[];
   setMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>;
@@ -57,7 +58,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({ children }) => {
         setIsChatStarted(JSON.parse(savedIsChatStarted));
       }
     } catch (error) {
-      console.error("Failed to load chat data from localStorage:", error);
+      logger.error('chat-context', "Failed to load chat data from localStorage:", error);
     }
     setIsHydrated(true);
   }, []);
@@ -73,7 +74,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({ children }) => {
         });
         localStorage.setItem('chatMessages', JSON.stringify(messagesToSave));
       } catch (error) {
-        console.error("Failed to save messages to localStorage:", error);
+        logger.error('chat-context', "Failed to save messages to localStorage:", error);
       }
     }
   }, [messages, isHydrated]);
@@ -88,7 +89,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({ children }) => {
           localStorage.removeItem('currentSessionId');
         }
       } catch (error) {
-        console.error("Failed to save session ID to localStorage:", error);
+        logger.error('chat-context', "Failed to save session ID to localStorage:", error);
       }
     }
   }, [currentSessionId, isHydrated]);
@@ -99,7 +100,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({ children }) => {
       try {
         localStorage.setItem('isChatStarted', JSON.stringify(isChatStarted));
       } catch (error) {
-        console.error("Failed to save chat started state to localStorage:", error);
+        logger.error('chat-context', "Failed to save chat started state to localStorage:", error);
       }
     }
   }, [isChatStarted, isHydrated]);
@@ -113,7 +114,7 @@ export const ChatProvider: React.FC<ChatProviderProps> = ({ children }) => {
       localStorage.removeItem('currentSessionId');
       localStorage.removeItem('isChatStarted');
     } catch (error) {
-      console.error("Failed to clear localStorage:", error);
+      logger.error('chat-context', "Failed to clear localStorage:", error);
     }
   };
 

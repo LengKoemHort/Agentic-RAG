@@ -9,6 +9,7 @@ import Link from "next/link";
 import { useEffect, useRef } from "react";
 import { useUser } from "@/context/UserContext";
 import { hasDocumentManagementPrivilege } from "@/services/users/user-helper";
+import { logger } from "@/lib/logger";
 
 interface MobileDocumentOptionsProps {
   isOpen: boolean;
@@ -38,6 +39,7 @@ export default function MobileDocumentOptions({
   const { user } = useUser();
   const hasDocumentManagement = user && hasDocumentManagementPrivilege(user);
   const panelRef = useRef<HTMLDivElement>(null);
+  const isProcessingRef = useRef(false);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -61,6 +63,9 @@ export default function MobileDocumentOptions({
   if (!isOpen || !selectedDocId) return null;
 
   const deleteDocument = async () => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
+
     try {
       if (hardDelete) {
         await hardDeleteDocument(selectedDocId, !!onDelete);
@@ -69,16 +74,23 @@ export default function MobileDocumentOptions({
       }
       onDelete?.();
     } catch (error) {
-      console.error("Failed to delete document", error);
+      logger.error('mobile-documents', "Failed to delete document", error);
+    } finally {
+      isProcessingRef.current = false;
     }
   };
 
   const handleRestore = async () => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
+
     try {
       await restoreDocument(selectedDocId, !!onRestore);
       onRestore?.();
     } catch (error) {
-      console.error("Failed to restore document", error);
+      logger.error('mobile-documents', "Failed to restore document", error);
+    } finally {
+      isProcessingRef.current = false;
     }
   };
 

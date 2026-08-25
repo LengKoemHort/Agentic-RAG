@@ -5,9 +5,12 @@ import {
   softDeleteDocument,
   hardDeleteDocument,
 } from "@/services/documents/document.service";
-import { DocumentProps } from "@/types/document-type";
+import { DocumentProps, formatDocumentTypeLabel } from "@/types/document-type";
+import { formatDocumentDateForDisplay } from "@/lib/document-date";
+import { logger } from "@/lib/logger";
 
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
+import Image from "next/image";
 import ConfirmDialog from "./confirm-delete";
 import { documentCardGrid } from "./table-grid";
 import ActionMenu from "./action-menu";
@@ -23,7 +26,7 @@ const departmentColorMap: Record<string, string> = {
   default: "bg-violet-500",
 };
 
-interface DocumentCardProps extends DocumentProps {
+interface DocumentCardProps extends Omit<DocumentProps, "file_size"> {
   disableViewFile?: boolean;
   showDeleteButton?: boolean;
   showRestoreButton?: boolean;
@@ -41,7 +44,6 @@ export default function DocumentCard({
   title,
   code,
   version,
-  file_size,
   department,
   document_type,
   effective_date,
@@ -59,34 +61,41 @@ export default function DocumentCard({
 }: DocumentCardProps) {
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   const [isRestoreDialogOpen, setIsRestoreDialogOpen] = useState(false);
+  const isDeletingRef = useRef(false);
 
   const handleDelete = async () => {
+    if (isDeletingRef.current) return;
+    isDeletingRef.current = true;
+
     try {
       if (hardDelete) {
-        // Skip reload for hard delete if callback provided
         await hardDeleteDocument(id, !!onDelete);
       } else {
         await softDeleteDocument(id);
       }
       
-      // Call the callback if provided (for optimistic UI update)
       if (onDelete) {
         onDelete();
       }
     } catch (error) {
-      console.error("Failed to delete document", error);
+      logger.error('document-card', "Failed to delete document", error);
     } finally {
+      isDeletingRef.current = false;
       setIsDeleteDialogOpen(false);
     }
   };
 
   const handleRestore = async () => {
+    if (isDeletingRef.current) return;
+    isDeletingRef.current = true;
+
     try {
       await restoreDocument(id, !!onRestore);
       onRestore?.();
     } catch (error) {
-      console.error("Failed to restore document", error);
+      logger.error('document-card', "Failed to restore document", error);
     } finally {
+      isDeletingRef.current = false;
       setIsRestoreDialogOpen(false);
     }
   };
@@ -97,7 +106,7 @@ export default function DocumentCard({
 
   return (
     <>
-      <div className="w-full rounded-md bg-base-100 p-2.5 shadow-sm">
+      <div className="w-full rounded-md bg-base-100 px-2.5 py-2 shadow-sm">
         <div className={`grid items-center gap-2 ${documentCardGrid}`}>
           <div className="flex items-center gap-2">
             <div className="h-7 w-5 flex-shrink-0">
@@ -106,7 +115,7 @@ export default function DocumentCard({
                 disabled={disableViewFile}
                 className="hover:cursor-pointer"
               >
-                <img src="/PDFicon.svg" alt="PDF" width={20} height={28} />
+                <Image src="/PDFicon.svg" alt="PDF" width={20} height={28} />
               </button>
             </div>
 
@@ -117,9 +126,6 @@ export default function DocumentCard({
               >
                 {title}
               </div>
-              <div className="max-w-full truncate text-[11px] text-base-content/50" title={code}>
-                {code}
-              </div>
             </div>
           </div>
 
@@ -129,24 +135,20 @@ export default function DocumentCard({
             </div>
           </div>
           <div className="flex w-full items-center justify-center truncate px-0.5 text-[11px] font-medium">
-            <div className="truncate text-center" title={file_size}>{file_size}</div>
-          </div>
-
-          <div className="flex w-full items-center justify-center truncate px-0.5 text-[11px] font-medium">
-            <div className="truncate max-w-full text-center" title={memos || ""}>
-              {memos || ""}
+            <div className="truncate max-w-full text-center" title={memos || "-"}>
+              {memos || "-"}
             </div>
           </div>
 
           <div className="flex w-full items-center justify-center truncate px-0.5 text-[11px] font-medium">
-            <div className="truncate text-center" title={effective_date || "No date"}>
-              {effective_date || "No date"}
+            <div className="truncate text-center" title={formatDocumentDateForDisplay(effective_date)}>
+              {formatDocumentDateForDisplay(effective_date)}
             </div>
           </div>
 
           <div className="flex w-full items-center justify-center self-center truncate px-0.5 text-[11px] font-medium">
-            <div className="truncate rounded-md px-1.5 py-0.5 text-center" title={document_type}>
-              {document_type}
+            <div className="truncate rounded-md px-1.5 py-0.5 text-center" title={formatDocumentTypeLabel(document_type)}>
+              {formatDocumentTypeLabel(document_type)}
             </div>
           </div>
 
@@ -173,17 +175,34 @@ export default function DocumentCard({
             </div>
           </div>
 
-          <ActionMenu
-            id={id}
-            showUpdateButton={showUpdateButton}
-            showDeleteButton={showDeleteButton}
-            showRestoreButton={showRestoreButton}
-            onDelete={() => setIsDeleteDialogOpen(true)}
-            onRestore={() => setIsRestoreDialogOpen(true)}
-            isVectorProcessed={isVectorProcessed}
-            showIsVectorProcessed={false}
-            status={status}
-          />
+          <div className="flex w-full items-center justify-center">
+            <button
+              type="button"
+              onClick={handleOpenDocument}
+              disabled={disableViewFile}
+              className={`h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors ${
+                disableViewFile
+                  ? 'cursor-not-allowed bg-base-300 text-base-content/50'
+                  : 'bg-primary text-primary-content hover:bg-primary/90'
+              }`}
+            >
+              View
+            </button>
+          </div>
+
+          <div className="flex w-full items-center justify-center">
+            <ActionMenu
+              id={id}
+              showUpdateButton={showUpdateButton}
+              showDeleteButton={showDeleteButton}
+              showRestoreButton={showRestoreButton}
+              onDelete={() => setIsDeleteDialogOpen(true)}
+              onRestore={() => setIsRestoreDialogOpen(true)}
+              isVectorProcessed={isVectorProcessed}
+              showIsVectorProcessed={false}
+              status={status}
+            />
+          </div>
         </div>
       </div>
       <ConfirmDialog

@@ -6,6 +6,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import Portal from "@/components/Portal";
+import { useChatContext } from "@/context/ChatContext";
 import { getContentLanguage, getKhmerFontClass } from "@/lib/language";
 import {
   deleteChatHistory,
@@ -13,11 +14,16 @@ import {
 } from "@/services/chats/chat-history.service";
 import {
   archiveChatSession,
-  bumpChatSession,
   getChatSessions,
   restoreChatSession,
 } from "@/services/chats/chat.service";
 import { ChatSession } from "@/types/chat-session-type";
+import { logger } from "@/lib/logger";
+
+const toTimestamp = (value?: string | null): number => {
+  const timestamp = Date.parse(value ?? "");
+  return Number.isFinite(timestamp) ? timestamp : 0;
+};
 
 function getSessionAnchorDate(session: ChatSession): string {
   return session.updated_at || session.created_at;
@@ -103,7 +109,15 @@ export default function SidebarHistory() {
   const pathname = usePathname();
   const router = useRouter();
   const queryClient = useQueryClient();
+  const { clearChat } = useChatContext();
   const popupRef = useRef<HTMLDivElement | null>(null);
+  const pinnedSessionRef = useRef<{
+    id: string;
+    anchorDate: string;
+    messageCount: number;
+  } | null>(null);
+  const optimisticAnchorRef = useRef<Record<string, string>>({});
+  const [activityVersion, setActivityVersion] = useState(0);
 
   const [activePopupSession, setActivePopupSession] = useState<string | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
@@ -112,6 +126,7 @@ export default function SidebarHistory() {
   const [sessionToDelete, setSessionToDelete] = useState<ChatSession | null>(null);
   const [isSavingTitle, setIsSavingTitle] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [mutatingSessionId, setMutatingSessionId] = useState<string | null>(null);
 
@@ -124,21 +139,73 @@ export default function SidebarHistory() {
     queryFn: () => getChatSessions({ archived: showArchived }),
   });
 
-  const visibleSessions = useMemo(() => {
-    return [...sessions]
-      .filter((session) => session.message_count > 0)
-      .sort((left, right) => {
-        const leftDate = new Date(getSessionAnchorDate(left)).getTime();
-        const rightDate = new Date(getSessionAnchorDate(right)).getTime();
-        return rightDate - leftDate;
-      });
-  }, [sessions]);
+  const visibleSessionEntries = useMemo(() => {
+    const filteredSessions = sessions.filter((session) => session.message_count > 0);
+    const pinnedSession = pinnedSessionRef.current;
+    const optimisticAnchors = optimisticAnchorRef.current;
+
+    if (pinnedSession && !filteredSessions.some((session) => session.id === pinnedSession.id)) {
+      pinnedSessionRef.current = null;
+    }
+
+    let shouldClearPinnedSession = false;
+
+    const decoratedSessions = filteredSessions.map((session) => {
+      let anchorDate = getSessionAnchorDate(session);
+      const backendAnchorTimestamp = toTimestamp(anchorDate);
+      const optimisticAnchorDate = optimisticAnchors[session.id];
+      const optimisticAnchorTimestamp = toTimestamp(optimisticAnchorDate);
+
+      if (optimisticAnchorDate) {
+        if (backendAnchorTimestamp >= optimisticAnchorTimestamp) {
+          delete optimisticAnchors[session.id];
+        } else {
+          anchorDate = optimisticAnchorDate;
+        }
+      }
+
+      if (pinnedSession && session.id === pinnedSession.id) {
+        const sessionMessageCount = Number(session.message_count ?? 0);
+        const pinnedAnchorTimestamp = toTimestamp(pinnedSession.anchorDate);
+        const effectiveAnchorTimestamp = toTimestamp(anchorDate);
+        const hasNewActivity =
+          sessionMessageCount > pinnedSession.messageCount ||
+          effectiveAnchorTimestamp > pinnedAnchorTimestamp;
+
+        if (!hasNewActivity) {
+          anchorDate = pinnedSession.anchorDate;
+        } else {
+          // New activity detected for the selected session; allow normal reordering.
+          shouldClearPinnedSession = true;
+        }
+      }
+
+      return { session, anchorDate };
+    });
+
+    decoratedSessions.sort((left, right) => {
+      const leftDate = new Date(left.anchorDate).getTime();
+      const rightDate = new Date(right.anchorDate).getTime();
+      return rightDate - leftDate;
+    });
+
+    if (shouldClearPinnedSession) {
+      pinnedSessionRef.current = null;
+    }
+
+    return decoratedSessions;
+  }, [sessions, activityVersion]);
+
+  const visibleSessions = useMemo(
+    () => visibleSessionEntries.map(({ session }) => session),
+    [visibleSessionEntries]
+  );
 
   const sessionsByGroup = useMemo(() => {
     const grouped: Record<string, ChatSession[]> = {};
 
-    visibleSessions.forEach((session) => {
-      const group = getSessionGroupLabel(getSessionAnchorDate(session));
+    visibleSessionEntries.forEach(({ session, anchorDate }) => {
+      const group = getSessionGroupLabel(anchorDate);
       if (!grouped[group]) {
         grouped[group] = [];
       }
@@ -146,7 +213,7 @@ export default function SidebarHistory() {
     });
 
     return grouped;
-  }, [visibleSessions]);
+  }, [visibleSessionEntries]);
 
   useEffect(() => {
     const handlePointerDown = (event: MouseEvent) => {
@@ -188,6 +255,27 @@ export default function SidebarHistory() {
     setEditedTitle("");
   }, [showArchived]);
 
+  useEffect(() => {
+    const handleSessionActivity = (event: Event) => {
+      const customEvent = event as CustomEvent<{ sessionId?: string }>;
+      const sessionId = customEvent.detail?.sessionId;
+      if (!sessionId) {
+        return;
+      }
+
+      optimisticAnchorRef.current[sessionId] = new Date().toISOString();
+      if (pinnedSessionRef.current?.id === sessionId) {
+        pinnedSessionRef.current = null;
+      }
+      setActivityVersion((prev) => prev + 1);
+    };
+
+    window.addEventListener("chat-session-activity", handleSessionActivity as EventListener);
+    return () => {
+      window.removeEventListener("chat-session-activity", handleSessionActivity as EventListener);
+    };
+  }, []);
+
   const handleRename = (session: ChatSession) => {
     setEditingSessionId(session.id);
     setEditedTitle(session.title || "");
@@ -207,6 +295,7 @@ export default function SidebarHistory() {
 
     setShowDeleteModal(false);
     setSessionToDelete(null);
+    setDeleteError(null);
   };
 
   const saveTitle = async (sessionId: string) => {
@@ -224,24 +313,25 @@ export default function SidebarHistory() {
       setEditedTitle("");
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
     } catch (error) {
-      console.error("Rename failed", error);
+      logger.error('sidebar-history', "Rename failed", error);
     } finally {
       setIsSavingTitle(false);
     }
   };
 
-  const handleSessionClick = async (sessionId: string) => {
-    try {
-      if (!showArchived && currentSessionId !== sessionId) {
-        await bumpChatSession(sessionId);
-        await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      }
-
-      router.push(`/c/${sessionId}`);
-    } catch (error) {
-      console.error("Failed to bump session", error);
-      router.push(`/c/${sessionId}`);
+  const handleSessionClick = (sessionId: string) => {
+    // Selecting a session should not mutate its ordering in history.
+    // Keep the list stable and only navigate to the selected session.
+    const selectedSession = sessions.find((session) => session.id === sessionId);
+    if (selectedSession) {
+      pinnedSessionRef.current = {
+        id: sessionId,
+        anchorDate: getSessionAnchorDate(selectedSession),
+        messageCount: selectedSession.message_count ?? 0,
+      };
     }
+
+    router.push(`/c/${sessionId}`, { scroll: false });
   };
 
   const handleArchiveToggle = async (session: ChatSession, nextArchived: boolean) => {
@@ -256,6 +346,7 @@ export default function SidebarHistory() {
       if (nextArchived) {
         await archiveChatSession(session.id);
         if (currentSessionId === session.id) {
+          clearChat();
           router.push("/c");
         }
       } else {
@@ -264,7 +355,7 @@ export default function SidebarHistory() {
 
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
     } catch (error) {
-      console.error(`${nextArchived ? "Archive" : "Restore"} failed`, error);
+      logger.error('sidebar-history', `${nextArchived ? "Archive" : "Restore"} failed`, error);
     } finally {
       setMutatingSessionId(null);
     }
@@ -499,6 +590,12 @@ export default function SidebarHistory() {
                 </div>
               </div>
 
+              {deleteError && (
+                <div className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-600">
+                  {deleteError}
+                </div>
+              )}
+
               <div className="mt-6 flex justify-end gap-2">
                 <button
                   type="button"
@@ -518,21 +615,27 @@ export default function SidebarHistory() {
 
                     try {
                       setIsDeleting(true);
+                      setDeleteError(null);
                       await deleteChatHistory(sessionToDelete.id);
 
                       if (currentSessionId === sessionToDelete.id) {
+                        clearChat();
                         router.push("/c");
                       }
 
                       await queryClient.invalidateQueries({
                         queryKey: ["sessions"],
                       });
-                    } catch (error) {
-                      console.error("Delete failed", error);
-                    } finally {
+
                       setIsDeleting(false);
                       setShowDeleteModal(false);
                       setSessionToDelete(null);
+                    } catch (error) {
+                      logger.error('sidebar-history', "Delete failed", error);
+                      setIsDeleting(false);
+                      setDeleteError(
+                        "Failed to delete. Make sure the server is running and try again."
+                      );
                     }
                   }}
                   className="btn border-none bg-red-500 text-white hover:bg-red-600 disabled:bg-red-300"

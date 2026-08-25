@@ -1,9 +1,11 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { MessageSquare, Trash2, Download, X } from "lucide-react";
+import { MessageSquare, Download, X, Trash2 } from "lucide-react";
 import { useUser } from "@/context/UserContext";
-import { UserRole } from "@/types/user-type";
+import { hasAdminPrivilege } from "@/services/users/user-helper";
+import API from "@/lib/axios";
+import { logger } from "@/lib/logger";
 
 interface FeedbackItem {
   message_id: string;
@@ -16,24 +18,30 @@ interface FeedbackItem {
   user_email?: string;
 }
 
+function escapeCsvValue(value: string): string {
+  const escaped = value.replace(/"/g, '""');
+  return /[",\n\r]/.test(value) ? `"${escaped}"` : escaped;
+}
+
 export default function FeedbackLogsPage() {
   const [feedbackList, setFeedbackList] = useState<FeedbackItem[]>([]);
   const [selectedFeedback, setSelectedFeedback] = useState<FeedbackItem | null>(null);
   const [filter, setFilter] = useState<"all" | "negative">("all");
+  const [loadingFeedback, setLoadingFeedback] = useState(false);
   const { user, loading } = useUser();
 
-  const isSuperAdmin = user?.groups?.includes(UserRole.SUPERADMIN);
+  const canAccess = hasAdminPrivilege(user);
 
   useEffect(() => {
     if (loading) return;
-    if (!isSuperAdmin) {
+    if (!canAccess) {
       return;
     }
     loadFeedback();
-  }, [isSuperAdmin, loading]);
+  }, [canAccess, loading]);
 
   if (loading) return null;
-  if (!isSuperAdmin) {
+  if (!canAccess) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-50">
         <div className="text-center">
@@ -47,35 +55,66 @@ export default function FeedbackLogsPage() {
     );
   }
 
-  const loadFeedback = () => {
-    const stored = localStorage.getItem("user_feedback");
-    if (stored) {
-      try {
-        const parsed = JSON.parse(stored);
-        setFeedbackList(parsed.reverse());
-      } catch (e) {
-        console.error("Error parsing feedback:", e);
-      }
+  const loadFeedback = async () => {
+    setLoadingFeedback(true);
+    try {
+      const res = await API.get("/api/chats/feedback/list/");
+      const apiItems = res.data?.body?.results ?? [];
+      const items: FeedbackItem[] = apiItems.map((item: any) => ({
+        message_id: item.message_id,
+        question: item.question,
+        answer: item.answer,
+        feedback_type: item.feedback_type,
+        feedback: item.feedback_text,
+        timestamp: item.timestamp,
+        user_name: item.user_name,
+        user_email: item.user_email,
+      }));
+      setFeedbackList(items.reverse());
+    } catch (e) {
+      logger.error('feedback', "Error fetching feedback from API:", e);
     }
-  };
-
-  const clearAllFeedback = () => {
-    if (confirm("Are you sure you want to delete all feedback?")) {
-      localStorage.removeItem("user_feedback");
-      setFeedbackList([]);
-    }
+    setLoadingFeedback(false);
   };
 
   const exportFeedback = () => {
-    const dataStr = JSON.stringify(feedbackList, null, 2);
-    const blob = new Blob([dataStr], { type: "application/json" });
+    const headers = ["Date", "User", "Email", "Question", "Answer", "Type", "Feedback"];
+    const rows = feedbackList.map((item) => [
+      new Date(item.timestamp).toLocaleString(),
+      item.user_name || "Unknown",
+      item.user_email || "Unknown",
+      item.question,
+      item.answer,
+      item.feedback_type,
+      item.feedback,
+    ]);
+    const csvContent = [headers, ...rows]
+      .map((row) => row.map((cell) => escapeCsvValue(String(cell ?? ""))).join(","))
+      .join("\r\n");
+    // Leading BOM so Excel opens the UTF-8 CSV correctly (Khmer/accented names, etc.)
+    const blob = new Blob([String.fromCharCode(0xfeff) + csvContent], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `feedback_logs_${new Date().toISOString().split("T")[0]}.json`;
+    link.download = `feedback_logs_${new Date().toISOString().split("T")[0]}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const clearAllFeedback = async () => {
+    if (!window.confirm("Are you sure you want to delete all feedback? This action cannot be undone.")) {
+      return;
+    }
+    setLoadingFeedback(true);
+    try {
+      await API.post("/api/chats/feedback/clear/");
+      setFeedbackList([]);
+    } catch (e) {
+      logger.error('feedback', "Error clearing feedback:", e);
+    }
+    setLoadingFeedback(false);
   };
 
   const filteredList = filter === "all" 

@@ -15,7 +15,7 @@ import {
   uploadDocumentNewVersion,
 } from "@/services/documents/document.service";
 import { DocumentProps } from "@/types/document-type";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
@@ -23,8 +23,13 @@ import { useState, useEffect, useRef, use } from "react";
 import DatePicker, { registerLocale } from "react-datepicker";
 import "react-datepicker/dist/react-datepicker.css";
 import { enGB } from "date-fns/locale";
+import { formatDocumentDateForApi, parseDocumentDate } from "@/lib/document-date";
+import { logger } from "@/lib/logger";
 
 registerLocale('en-GB', enGB);
+
+const DOCX_ONLY_ACCEPT =
+  ".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 type Params = Promise<{ id: string }>;
 
@@ -74,10 +79,19 @@ export default function UploadDocumentPage(props: {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const queryClient = useQueryClient();
+
   const uploadFileNewVersion = useMutation({
     mutationFn: (payload: any) =>
       uploadDocumentNewVersion(payload, documentId),
     onSuccess: () => {
+      // Refresh document list and document detail caches so UI shows updated dates
+      try {
+        queryClient.invalidateQueries({ queryKey: ['documents'] });
+        queryClient.invalidateQueries({ queryKey: ['document_id', documentId] });
+      } catch (e) {
+        logger.warn('update', 'Failed to invalidate queries', e);
+      }
       router.back();
     },
     onError: () => {
@@ -89,6 +103,12 @@ export default function UploadDocumentPage(props: {
     mutationFn: (payload: any) =>
       updateDocumentVersion(payload, documentId),
     onSuccess: () => {
+      try {
+        queryClient.invalidateQueries({ queryKey: ['documents'] });
+        queryClient.invalidateQueries({ queryKey: ['document_id', documentId] });
+      } catch (e) {
+        logger.warn('update', 'Failed to invalidate queries', e);
+      }
       router.back();
     },
     onError: () => {
@@ -106,26 +126,8 @@ export default function UploadDocumentPage(props: {
       setVersion(documentData.version || "");
       setMemos(documentData.memos || "");
 
-      if ((documentData as DocumentProps).effective_date) {
-        // Parse dd-mm-yyyy format
-        const [day, month, year] = (documentData as DocumentProps).effective_date!.split('-').map(Number);
-        const effectiveDate = new Date(year, month - 1, day);
-        if (!isNaN(effectiveDate.getTime())) {
-          setEffectiveDate(effectiveDate);
-        } else {
-          setEffectiveDate(null);
-        }
-      }
-      if ((documentData as DocumentProps).expiry_date) {
-        // Parse dd-mm-yyyy format
-        const [day, month, year] = (documentData as DocumentProps).expiry_date!.split('-').map(Number);
-        const expiryDate = new Date(year, month - 1, day);
-        if (!isNaN(expiryDate.getTime())) {
-          setExpiryDate(expiryDate);
-        } else {
-          setExpiryDate(null);
-        }
-      }
+      setEffectiveDate(parseDocumentDate((documentData as DocumentProps).effective_date));
+      setExpiryDate(parseDocumentDate((documentData as DocumentProps).expiry_date));
     }
   }, [documentData]);
 
@@ -194,24 +196,32 @@ export default function UploadDocumentPage(props: {
     // }
 
     if (effectiveDate) {
-      formData.append("effective_date", effectiveDate.toISOString().split('T')[0]);
+      formData.append("effective_date", formatDocumentDateForApi(effectiveDate) || "");
     }
-    if (expiryDate) {
-      formData.append("expiry_date", expiryDate.toISOString().split('T')[0]);
+
+    if (expiryDate && effectiveDate && expiryDate < effectiveDate) {
+      alert("Expiry Date must be on or after Effective Date.");
+      return;
     }
+
+    formData.append("expiry_date", formatDocumentDateForApi(expiryDate) || "");
 
     const hasFile =
       formData.has("file") && formData.get("file") instanceof File;
 
     if (isActive !== originalActive.current) {
-      if (!isActive) {
-        await softDeleteDocument(documentId, true);
-        router.back();
-        return;
-      } else {
-        await restoreDocument(documentId, true);
-        router.push("/d/archive");
-        return;
+      try {
+        if (!isActive) {
+          await softDeleteDocument(documentId, true);
+          router.back();
+          return;
+        } else {
+          await restoreDocument(documentId, true);
+          router.push("/d");
+          return;
+        }
+      } catch (err) {
+        logger.warn('update', "[UpdatePage] Status change failed:", err);
       }
     }
 
@@ -255,10 +265,19 @@ export default function UploadDocumentPage(props: {
             required={false}
             ref={fileInputRef}
             type="file"
+            accept={DOCX_ONLY_ACCEPT}
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files[0]) {
-                setFile(e.target.files[0]);
+                const selectedFile = e.target.files[0];
+                const isDocx = selectedFile.name.toLowerCase().endsWith(".docx");
+                if (!isDocx) {
+                  alert("Only DOCX files are allowed right now.");
+                  e.target.value = "";
+                  setFile(null);
+                  return;
+                }
+                setFile(selectedFile);
               } else {
                 setFile(null);
               }
@@ -376,7 +395,14 @@ export default function UploadDocumentPage(props: {
 
             <DatePicker
               selected={effectiveDate}
-              onChange={(date: Date | null) => setEffectiveDate(date)}
+              onChange={(date: Date | null) => {
+                if (date) {
+                  const localDate = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0);
+                  setEffectiveDate(localDate);
+                } else {
+                  setEffectiveDate(null);
+                }
+              }}
               dateFormat="dd-MM-yyyy"
               placeholderText="dd-mm-yyyy"
               locale={enGB}
@@ -398,7 +424,15 @@ export default function UploadDocumentPage(props: {
 
             <DatePicker
               selected={expiryDate}
-              onChange={(date: Date | null) => setExpiryDate(date)}
+              minDate={effectiveDate ?? undefined}
+              onChange={(date: Date | null) => {
+                if (date) {
+                  const localDate = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0);
+                  setExpiryDate(localDate);
+                } else {
+                  setExpiryDate(null);
+                }
+              }}
               dateFormat="dd-MM-yyyy"
               placeholderText="dd-mm-yyyy"
               locale={enGB}

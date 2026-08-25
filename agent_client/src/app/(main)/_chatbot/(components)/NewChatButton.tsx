@@ -5,6 +5,7 @@ import React, { useState } from "react";
 import { LucideMessageSquareText } from "lucide-react";
 import { createNewChatSession } from "@/services/chats/chat.service";
 import { useQueryClient } from "@tanstack/react-query";
+import { logger } from "@/lib/logger";
 
 export default function SidebarNewChatButton({
   minimized,
@@ -25,7 +26,7 @@ export default function SidebarNewChatButton({
       queryClient.invalidateQueries({ queryKey: ['sessions'] });
       router.push(`/c/${newSession.id}`);
     } catch (error: unknown) {
-      console.error("Failed to create new chat:", error);
+      logger.error('new-chat', "Failed to create new chat:", error);
     } finally {
       setLoading(false);
     }

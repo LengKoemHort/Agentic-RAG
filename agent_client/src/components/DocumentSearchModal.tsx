@@ -4,6 +4,7 @@ import React, { useEffect, useState, useRef } from "react";
 import { Search, Mic, MicOff, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import ScrollArea from "@/components/ui/scroll-area";
+import { logger } from "@/lib/logger";
 
 interface DocumentSearchModalProps {
   isOpen: boolean;
@@ -61,7 +62,7 @@ export default function DocumentSearchModal({
       };
 
       recognition.onerror = (event: any) => {
-        console.error("Speech recognition error:", event.error);
+        logger.error('document-search', "Speech recognition error:", event.error);
         setIsListening(false);
       };
 
@@ -101,7 +102,7 @@ export default function DocumentSearchModal({
       // Backend endpoint is pending integration.
       setSearchResults([]);
     } catch (error) {
-      console.error("Error searching documents:", error);
+      logger.error('document-search', "Error searching documents:", error);
       setSearchResults([]);
     } finally {
       setLoading(false);

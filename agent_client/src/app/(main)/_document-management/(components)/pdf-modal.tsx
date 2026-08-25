@@ -3,8 +3,9 @@
 import { useEffect, useState } from "react";
 import { useUser } from "@/context/UserContext";
 import PDFViewer from "@/components/PDFViewer/PDFViewerBlob";
-import { viewDocument, getDocumentDetail } from "@/services/documents/document.service";
+import { viewDocument, getDocumentDetail, viewDocumentDownloadPrivilege } from "@/services/documents/document.service";
 import { getErrorMessage } from "@/lib/error-handler";
+import { logger } from "@/lib/logger";
 
 interface PDFModalProps {
   isOpen: boolean;
@@ -53,7 +54,7 @@ export default function PDFModal({
           }
         })
         .catch((err: unknown) => {
-          console.error("Error loading document:", err);
+          logger.error('pdf', "Error loading document:", err);
           setError(getErrorMessage(err));
         })
         .finally(() => {
@@ -90,7 +91,7 @@ export default function PDFModal({
     const isLocalhost = window.location.hostname === 'localhost' ||
       window.location.hostname === '127.0.0.1' ||
       window.location.hostname.includes('localhost') ||
-      window.location.hostname.includes('192.168.112.86');
+      window.location.hostname === '127.0.0.1';
 
     if (isLocalhost) {
       // For localhost, show download option instead
@@ -129,9 +130,7 @@ export default function PDFModal({
               {hasDownloadPrivilege && (
               <button
                 onClick={() => {
-                  const link = document.createElement('a');
-                  link.href = `/api/documents/${documentId}/download/`;
-                  link.click();
+                  void viewDocumentDownloadPrivilege(documentId);
                 }}
                 className="flex-1 px-6 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition font-medium text-center"
               >

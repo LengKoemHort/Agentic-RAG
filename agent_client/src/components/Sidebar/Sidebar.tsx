@@ -26,8 +26,8 @@ export default function Sidebar({
         sticky top-0 z-10 flex h-full flex-col self-start transition-all duration-300
         ${
           open
-            ? "w-[236px] gap-2.5 px-2.5 py-2.5"
-            : "w-[60px] items-center gap-2 p-2"
+            ? "w-[var(--app-sidebar-open-width)] gap-2.5 px-2.5 py-2.5"
+            : "w-[var(--app-sidebar-closed-width)] items-center gap-2 p-2"
         }
       `}
     >
